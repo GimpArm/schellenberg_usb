@@ -41,6 +41,7 @@ from custom_components.schellenberg_usb.const import (
     SIGNAL_DEVICE_EVENT,
     SIGNAL_DEVICE_EVENT_CAPTURE,
     STATUS_FRAME_CAPTURE_STALE_TIMEOUT_SECONDS,
+    STOP_COMMAND_RESEND_DELAY_SECONDS,
 )
 from tests.conftest import FakeTransport, written
 
@@ -1658,6 +1659,13 @@ async def test_control_blind_stop_sends_two_extra_resends_after_being_accepted(
     - after its own primary, acked stop is accepted, rather than relying
     on that single frame alone. See this constant's own comment in
     const.py for why two is still safe.
+
+    These now run inside a detached background task
+    (_send_stop_resends_and_cleanup()) rather than inline before this
+    same call returns - see control_blind_stop()'s own docstring for why
+    - so this test waits for that task via hass.async_block_till_done()
+    before checking the final write count, rather than assuming the task
+    resolving CONFIRMED already means they have fired.
     """
 
     real_sleep = asyncio.sleep
@@ -1685,6 +1693,7 @@ async def test_control_blind_stop_sends_two_extra_resends_after_being_accepted(
     connected_api._handle_message("t1")  # the primary stop is accepted
 
     assert await asyncio.wait_for(task, timeout=1) is StopOutcome.CONFIRMED
+    await connected_api.hass.async_block_till_done()
     # The primary stop plus two extra, best-effort resends - all three
     # plain stop writes for the same device, since control_blind() itself
     # never waits for or reacts to a reply (see its own docstring).
@@ -1707,6 +1716,10 @@ async def test_control_blind_stop_skips_resends_once_a_real_stop_frame_arrives(
     exactly the scenario the test above exercises, which still passes
     unchanged (asserts all three writes), so this is additive, not a
     replacement.
+
+    Also waits for the detached resend task via hass.async_block_till_
+    done() before the final assertion - see the companion test above's
+    own docstring for why.
     """
     connected_api.register_entity("AAAAAA", "10", "Test Blind")
     real_sleep = asyncio.sleep
@@ -1732,6 +1745,221 @@ async def test_control_blind_stop_skips_resends_once_a_real_stop_frame_arrives(
     # Neither best-effort resend fired - just the one, already-confirmed
     # primary write.
     assert len(written(connected_api)) == 1
+
+
+async def test_control_blind_stop_acked_at_out_records_time_before_resends(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """acked_at_out exists so async_stop_cover() (cover.py) can correct its
+    own final position estimate for whatever gap remains between the
+    primary accept and this call actually resuming - see that parameter's
+    own paragraph in this method's docstring for the full reasoning. Must
+    report the moment of the primary accept itself.
+
+    This call's own two extra resends run in a detached background task
+    now (_send_stop_resends_and_cleanup()) rather than inline, so they can
+    no longer push this value later by actually delaying this call's own
+    return the way an earlier version of this method could - a future
+    regression moving the append below back to after spawning that task
+    would still be caught here all the same, since accept_time is
+    captured independently, before "t1" is even delivered.
+
+    A fake, controllable clock - rather than plain real time.monotonic() -
+    still makes asyncio.sleep's own patched advance clearly distinguishable
+    from whatever time.monotonic() reports when this call actually
+    resumes. Awaited through _run_until() rather than asyncio.wait_for()'s
+    own real-time timeout: that timeout is itself implemented on top of
+    time.monotonic(), so the same patch would otherwise starve a real
+    deadline of any genuine wall-clock time to measure against.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float, *args: object, **kwargs: object) -> None:
+        clock.advance(delay)
+        # A bare `return` here would never let the writer task run.
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    acked_at_out: list[float] = []
+    task = asyncio.ensure_future(
+        connected_api.control_blind_stop(
+            "10", device_id="AAAAAA", acked_at_out=acked_at_out
+        )
+    )
+    await _run_until(lambda: len(written(connected_api)) == 1)
+    accept_time = clock()
+    connected_api._handle_message("t1")
+
+    await _run_until(lambda: task.done())
+    assert task.result() is StopOutcome.CONFIRMED
+    assert acked_at_out == [accept_time]
+    await connected_api.hass.async_block_till_done()
+
+
+async def test_control_blind_stop_overlapping_calls_do_not_cross_contaminate_ack_times(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression guard for the race this fix closes: a second
+    control_blind_stop() call for the same device, landing while the
+    first call is still inside its own best-effort resend phase (lock
+    already released there - see this method's own docstring), must
+    never have its own acked_at_out receive the other call's own accept
+    time, or vice versa.
+
+    Before the per-call acked_at_out fix this guards, both calls wrote the
+    one moment their own primary write was accepted into a single,
+    device-keyed dict, read back only later through a separate getter - a
+    window, for the *same* device, where a second call's own accept could
+    overwrite the first call's entry before the first call's own caller
+    ever read it back. acked_at_out instead hands each call its own value
+    directly, with no shared state left for a second, overlapping call to
+    overwrite - found in review, and unaffected by control_blind_stop()'s
+    own resends moving to a detached task since: each call's own accept is
+    appended, synchronously, before that call ever spawns its own resend
+    task, let alone before a second call's.
+
+    control_blind_stop() itself now returns right after its own accept,
+    so it is no longer *this call* that sits parked mid-resend the way it
+    used to - that now happens inside its own detached background task
+    (_send_stop_resends_and_cleanup()) instead, after this call has
+    already returned. asyncio.sleep is patched selectively: only the very
+    first call to it with the resend loop's own delay blocks, on a gate
+    this test releases explicitly - every other call (including both of
+    the second call's own two resends) resolves straight away. This lets
+    the second call's entire lifecycle run to completion while the first
+    call's own detached resend task is deterministically still parked on
+    its own first resend, rather than racing against however the event
+    loop happens to schedule the two tasks relative to each other.
+    """
+    real_sleep = asyncio.sleep
+    resend_sleep_calls = 0
+    first_resend_gate = asyncio.Event()
+
+    async def controlled_sleep(delay: float, *args: object, **kwargs: object) -> None:
+        nonlocal resend_sleep_calls
+        if delay == STOP_COMMAND_RESEND_DELAY_SECONDS:
+            resend_sleep_calls += 1
+            if resend_sleep_calls == 1:
+                await first_resend_gate.wait()
+                return
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", controlled_sleep)
+
+    acked_a: list[float] = []
+    acked_b: list[float] = []
+
+    task_a = asyncio.ensure_future(
+        connected_api.control_blind_stop("10", device_id="AAAAAA", acked_at_out=acked_a)
+    )
+    await _run_until(lambda: len(written(connected_api)) == 1)
+    connected_api._handle_message("t1")
+    assert await asyncio.wait_for(task_a, timeout=1) is StopOutcome.CONFIRMED
+    assert len(acked_a) == 1
+    # task_a itself has already returned - its own best-effort resends now
+    # run inside a detached task instead, parked on first_resend_gate.
+    await _run_until(lambda: resend_sleep_calls == 1)
+
+    connected_api._handle_message("t0")
+    task_b = asyncio.ensure_future(
+        connected_api.control_blind_stop("10", device_id="AAAAAA", acked_at_out=acked_b)
+    )
+    await _run_until(
+        lambda: written(connected_api).count(_blind_payload("10", CMD_STOP)) == 2
+    )
+    connected_api._handle_message("t1")
+    assert await asyncio.wait_for(task_b, timeout=1) is StopOutcome.CONFIRMED
+
+    assert len(acked_a) == 1
+    assert len(acked_b) == 1
+    assert acked_a[0] != acked_b[0]
+
+    first_resend_gate.set()
+    await connected_api.hass.async_block_till_done()
+
+
+async def test_control_blind_stop_skips_its_own_resend_once_cancelled(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new move or stop for this device must end a prior stop's own
+    still-pending detached resend task, not let it fire anyway and
+    silently re-stop (or interfere with) a device a newer command has
+    already moved on from - after that task has already sent a resend
+    of its own, not only when cancellation happens to land before its
+    very first one. A version of this test that gated the first resend
+    delay and cancelled before ever releasing it (so no resend was ever
+    actually sent) would still pass even if cancel_pending_move() were a
+    no-op that checked nothing at all, since the loop would never reach
+    its own resend-send call either way - proving only that the first
+    delay was gated, not that cancellation itself does anything.
+
+    Mirrors test_control_blind_with_retry_skips_the_resend_once_a_stop_is_
+    requested for this exact same mechanism on the stop side instead, but
+    cannot reuse its instant-sleep-then-cancel-before-awaiting structure
+    unchanged: control_blind_with_retry() registers its own move_call_token
+    up front, before its first write, so that sibling test's early
+    cancel_pending_move() call always lands on a token already there to
+    find. control_blind_stop()'s own token is registered later - only
+    once the primary write is actually confirmed accepted (see this
+    method's own comment for why) - so with asyncio.sleep patched to
+    resolve instantly throughout, the detached task's entire first loop
+    iteration (its own delay, both checks, and the resend write itself)
+    would run to completion before this test coroutine ever regained
+    control from awaiting task, the same race test_control_blind_stop_
+    overlapping_calls_do_not_cross_contaminate_ack_times's own docstring
+    already describes from scratch, the one time this test gated the first
+    delay instead of the second. Gating only the *second* resend's own
+    delay behind an Event, and leaving the first to resolve instantly as
+    before, lets the first resend fire for real - proving this test rig
+    genuinely exercises that call site - while still deterministically
+    parking the detached task right before its second one, so
+    cancel_pending_move() can be called exactly there rather than racing
+    however the event loop happens to schedule the two relative to each
+    other.
+    """
+    real_sleep = asyncio.sleep
+    resend_sleep_calls = 0
+    second_resend_gate = asyncio.Event()
+
+    async def controlled_sleep(delay: float, *args: object, **kwargs: object) -> None:
+        nonlocal resend_sleep_calls
+        if delay == STOP_COMMAND_RESEND_DELAY_SECONDS:
+            resend_sleep_calls += 1
+            if resend_sleep_calls == 2:
+                await second_resend_gate.wait()
+                return
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", controlled_sleep)
+
+    task = asyncio.ensure_future(
+        connected_api.control_blind_stop("10", device_id="AAAAAA")
+    )
+    await _run_until(lambda: len(written(connected_api)) == 1)
+
+    connected_api._handle_message("t1")  # the primary stop is accepted
+    assert await asyncio.wait_for(task, timeout=1) is StopOutcome.CONFIRMED
+    # task itself has already returned - its own best-effort resends now
+    # run inside the detached task instead. Its first delay resolves
+    # instantly and its resend actually goes out here, deterministically
+    # parked on second_resend_gate immediately afterwards rather than
+    # merely assumed to reach that point.
+    await _run_until(lambda: resend_sleep_calls == 2)
+    assert len(written(connected_api)) == 2
+
+    connected_api.cancel_pending_move("AAAAAA")
+    second_resend_gate.set()
+
+    await connected_api.hass.async_block_till_done()
+    # The primary write plus the one resend already sent before
+    # cancellation - the second resend's own cancellation check skipped
+    # it, not merely delayed it.
+    assert len(written(connected_api)) == 2
+    assert connected_api._moves_in_progress == {}
+    assert connected_api._move_cancel_requested == {}
 
 
 async def test_control_blind_stop_logs_the_transmitter_wait_before_writing(

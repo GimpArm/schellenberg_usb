@@ -287,8 +287,10 @@ POSITION_UPDATE_LOOP_TIMEOUT_SECONDS = 120.0
 # for why the stop side's resend does not need the same check.
 #
 # What that check cannot see is a stop that never goes through this
-# integration's own command path at all - a physical remote or a
-# Gurtwickler winder's own local buttons, observed here only as a passive
+# integration's own command path at all - a physical remote, or the local
+# buttons on an electric strap winder (a small motor retrofitted into
+# the housing, with local up/down buttons in place of a hand crank),
+# observed here only as a passive
 # wire-level echo with no corresponding cancel_pending_move() call. That
 # case has no timing floor to bound it by (unlike a stop issued through
 # control_blind_stop(), which needs to acquire the lock, wait for the
@@ -312,57 +314,83 @@ MOVE_COMMAND_EXTRA_RESENDS = 2
 # Kept equal to STOP_COMMAND_RESEND_DELAY_SECONDS deliberately: both
 # model the same kind of deliberately-introduced gap on an otherwise-idle
 # transmitter. The previously-documented case this module cannot actually
-# close - an externally-originated (physical remote/Gurtwickler) stop
+# close - an externally-originated (physical remote/electric strap winder) stop
 # racing this resend - widens proportionally with this delay, same
 # trade-off as the stop side, accepted here the same way.
 MOVE_COMMAND_RESEND_DELAY_SECONDS = 0.9
 
 # How close cover.py's own elapsed-time position estimate must already be
-# to the edge it was heading toward (0 for closing, 100 for opening), AND
-# how close that same move's own *starting* position must have been to
-# the opposite edge, for a real STOPPED echo on an untargeted move
-# (_handle_event()'s EVENT_STOPPED branch, self._target_position already
-# None) to be treated as that move reaching its own physical end stop and
-# snapped the rest of the way to the exact value, rather than left at the
-# estimate as-is.
+# to the edge it was heading toward (0 for closing, 100 for opening) for a
+# real STOPPED echo on an untargeted move (_handle_event()'s EVENT_STOPPED
+# branch, self._target_position already None) to be treated as that move
+# reaching its own physical end stop and snapped the rest of the way to
+# the exact value, rather than left at the estimate as-is.
 #
-# An untargeted move - always a paired remote, a wall switch, or a
-# Gurtwickler winder's own local buttons, never this integration's own
-# async_open_cover()/async_close_cover(), which always set a 0/100
-# _target_position of their own first - has no intermediate target by
-# definition, so it can only end one of two ways: the motor runs to its
-# own mechanical limit, or something stops it part-way (most plausibly a
-# deliberate press of the remote's own stop button). Nothing in the
-# STOPPED echo itself says which one happened; this is the only signal
-# available to tell them apart. In practice, closing this way consistently
-# lands the estimate at 2%, opening at 98%, never the exact 0/100 the
-# motor physically reached - calibration's own travel_time is necessarily
-# an approximation
-# of a real motor's, and the two rarely agree to the second, so the *true*
-# end stop almost never lines up with elapsed time crossing exactly 0/100.
+# An untargeted move - a paired remote, a wall switch, or an electric
+# strap winder's own local buttons, or this integration's own
+# async_open_cover()/async_close_cover() left to run to its natural end
+# rather than a specific percentage (both leave self._target_position
+# None and rely on the motor's own mechanical limit the same way an
+# external press does, unlike set_cover_position(), which always sets an
+# explicit target first) - has no intermediate target by definition, so it
+# can only end one of two ways: the motor runs to its own mechanical
+# limit, or something stops it part-way (most plausibly a deliberate press
+# of the remote's own stop button, or - for a Home-Assistant-issued move -
+# async_stop_cover(), which handles that case entirely on its own and
+# never reaches this branch; see its own docstring). Nothing in the
+# STOPPED echo itself says which of the two happened; position is the only
+# signal available here. In practice, closing this way consistently lands
+# the estimate at 2%, opening at 98%, never the exact 0/100 the motor
+# physically reached - calibration's own travel_time is necessarily an
+# approximation of a real motor's, and the two rarely agree to the second,
+# so the *true* end stop almost never lines up with elapsed time crossing
+# exactly 0/100.
 #
-# Position alone is NOT enough to tell a genuine end stop apart from a
-# deliberate mid-travel stop, though: nudging a blind open to a
-# deliberately chosen 98% (open, but intentionally not quite all the way)
-# via the remote is exactly the kind of real, intentional near-edge stop
-# that a position-only check would snap straight to 100% regardless,
-# silently overriding the position the stop button was actually pressed
-# to reach. Requiring the move to have also *started* within this same
-# tolerance of the opposite edge (_move_start_position - see its own
-# clearing a few lines below the check that reads it) closes that gap: a
-# deliberate nudge from some other, non-edge position never satisfies it,
-# while a genuine full-range traversal (closed-to-open or open-to-closed)
-# always does. It still cannot tell a deliberate stop chosen a few percent
-# short of full travel *when that move also genuinely started from the
-# opposite edge* (closing all the way, then choosing to reopen to exactly
-# 98%, say) apart from a real end stop with the same drift - no further
-# signal distinguishes those two at the position/timing level available
-# here - but it narrows the false-positive window from "any near-edge
-# stop" down to that one specific, much rarer case. Kept comfortably above
-# the reported 2% gap (with headroom for other blinds' own drift), while
-# staying far below any realistic deliberate stop position reached from a
-# non-edge start.
+# This used to also require the move to have *started* within this same
+# tolerance of the opposite edge, to avoid silently overriding a
+# deliberate near-edge stop via the remote's own stop button (nudging a
+# blind open to a deliberately chosen 98%, say). Dropped for this branch
+# specifically - found from a direct real-world report: driving an
+# electric strap winder's own up button from 68% ran the motor to its
+# actual physical end stop, but the dashboard settled at 98%, not 100%,
+# since the move never started near the opposite edge at all. The extra
+# condition turned out to protect against a scenario this branch can never
+# actually see: every move reaching here is untargeted by definition, so
+# nothing reaching it ever represents a deliberately chosen *arbitrary*
+# percentage - that only exists via an explicit target (set_cover_
+# position()) or a Home-Assistant-issued stop (async_stop_cover()), both
+# of which take a different path and are unaffected by this constant's
+# value here. async_stop_cover()'s own, separate snap-to-endstop check
+# deliberately keeps the opposite-edge-start requirement for exactly this
+# reason - see its own docstring - since a manual Stop press, a script, or
+# an automation genuinely can mean "stop a few percent short of this edge
+# on purpose", unlike anything reaching this branch.
+#
+# Kept comfortably above the reported 2% gap (with headroom for other
+# blinds' own drift), while staying low enough that a move merely passing
+# near an edge without actually reaching it - a deliberate stop chosen
+# close to, but short of, full travel - stays rare enough not to matter in
+# practice.
 NEAR_END_STOP_SNAP_TOLERANCE_PERCENT = 5
+
+# How much to backdate self._move_start_time when _apply_decoded_event()'s
+# STARTED_MOVING branch is confirming a genuinely externally-triggered
+# move (its own genuinely_idle check - see that branch's own comment).
+# An open/close issued through this integration sets that timestamp
+# synchronously at command-send time, but a move triggered by a physical
+# remote, wall switch, or electric strap winder only reaches that branch
+# once its wireless echo has been decoded - systematically later than the
+# blind actually started moving, observed directly as a ~1.6s gap between
+# an electric strap winder button press and the dashboard position updating.
+# Uncompensated, a brief tap just before the opposite endstop could then
+# have this module's own elapsed-time estimate (and NEAR_END_STOP_SNAP_
+# TOLERANCE_PERCENT's own snap check above) both undercount how far the
+# blind actually travelled, converging on 96-99% instead of the true
+# endstop it had actually reached, exactly as reported. A single fixed
+# value rather than one configurable per device: the lag comes from this
+# module's own decode pipeline, not anything about a specific blind, so
+# one number serves every device alike.
+EXTERNAL_MOVE_START_LATENCY_SECONDS = 1.6
 
 # Device verification
 VERIFY_TIMEOUT = 5  # seconds to wait for verification response

@@ -60,6 +60,9 @@ from custom_components.schellenberg_usb.const import (
     STATUS_IDENTITY_SOURCE_UNKNOWN,
     SUBENTRY_TYPE_BLIND,
 )
+from custom_components.schellenberg_usb.runtime_translation_text import (
+    runtime_translation_text,
+)
 from tests.conftest import written
 
 DEVICE_ID = "ABCDEF"
@@ -719,7 +722,8 @@ async def test_live_calibration_pairing_captures_status_identity_via_discovery(
     leads to) ended up with CONF_SECONDARY_STATUS_IDENTITIES permanently
     empty and no CONF_STATUS_DEVICE_ID/CONF_STATUS_ENUM override at all -
     reported live, comparing a freshly-paired blind's empty "Zusätzliche
-    Statusidentitäten" field against an older blind's populated one. The
+    Statusidentitäten" ("Additional status identities") field against an
+    older blind's populated one. The
     two tests above already prove the "discovery finds nothing" case still
     reaches CREATE_ENTRY correctly; this one is the actual positive case -
     a real primary and secondary identity, captured and persisted.
@@ -2345,11 +2349,11 @@ async def test_discover_status_conflicting_primary_keeps_existing_and_adds_secon
 
     Regression scenario: Developer Tools' own "Discover status" dialog,
     run against an already-paired blind whose status identity an
-    electronic Gurtwickler's own motor echo had already confirmed, finds
+    electric strap winder's own motor echo had already confirmed, finds
     the *original remote*'s identity instead (the same stick also hears
     it). Without this protection, that would replace both the primary
     identity and the whole secondary list with just this one run's
-    result - the Gurtwickler's identity would not even survive as a
+    result - the electric strap winder's identity would not even survive as a
     secondary, leaving it producing no reaction in Home Assistant
     afterward. Mirrors the identical protection
     test_confirm_status_discovery_keeps_calibration_primary_on_conflict
@@ -2394,7 +2398,7 @@ async def test_discover_status_conflicting_primary_keeps_existing_and_adds_secon
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
     updated = entry.subentries[blind.subentry_id]
-    # The Gurtwickler's own, already-working primary survives untouched...
+    # The electric strap winder's own, already-working primary survives untouched...
     assert updated.data[CONF_STATUS_DEVICE_ID] == DEVICE_ID
     assert updated.data[CONF_STATUS_ENUM] == DEVICE_ENUM
     # ...and both the remote's own primary and its own secondary are
@@ -2904,6 +2908,60 @@ async def test_test_motor_command_failed_shows_retry_notice(
     assert result["errors"] == {"base": "command_failed"}
     assert result["description_placeholders"]["retry_notice"]  # type: ignore[index]
     assert written(connected_api) == []
+
+
+async def test_test_motor_remote_notice_differs_for_pairing_vs_existing(
+    hass: HomeAssistant,
+    connected_api: SchellenbergUsbApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """test_motor's "remote_notice" placeholder must name the right
+    preceding step for how this motor was actually connected, not the
+    same text regardless of how this step was reached.
+
+    A fresh pairing (async_step_user() -> async_step_name_device() ->
+    calibration_method_choice()'s own "test_motor" option) already
+    selected the already-paired remote's own channel for this motor one
+    step earlier, during the pairing attempt itself - so this step only
+    needs to say the programming button wants pressing again.
+    async_step_test_existing()'s own re-test of an *already*-paired
+    blind, long after its original pairing, cannot assume that: the
+    remote may have addressed other blinds since, so this step's own
+    text for that case spells out reselecting the channel too. See
+    _test_motor_placeholders()'s own branch on self._pairing_workflow,
+    and async_step_test_motor()'s docstring for the full reasoning.
+    """
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
+    entry = _build_hub_entry(hass, connected_api)
+    monkeypatch.setattr(
+        connected_api,
+        "pair_device_and_wait",
+        AsyncMock(return_value=(DEVICE_ID, DEVICE_ENUM)),
+    )
+    result = await _start_pairing_flow(hass, entry)
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={CONF_DEVICE_NAME: "Hybrid Blind"}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={"next_step_id": "test_motor"}
+    )
+    assert result["step_id"] == "test_motor"
+    assert result["description_placeholders"]["remote_notice"] == (  # type: ignore[index]
+        runtime_translation_text(hass, "test_motor_remote_notice_pairing")
+    )
+
+    blind = _add_existing_blind(hass, entry)
+    result = await _start_reconfigure_flow(hass, entry, blind)
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={"next_step_id": "test_existing"}
+    )
+    assert result["step_id"] == "test_motor"
+    assert result["description_placeholders"]["remote_notice"] == (  # type: ignore[index]
+        runtime_translation_text(hass, "test_motor_remote_notice_existing")
+    )
 
 
 async def test_did_motor_move_true_for_an_existing_blind_aborts_successfully(
@@ -3435,6 +3493,48 @@ async def test_copy_diagnostics_shows_dashes_not_none_with_no_position_history(
     assert "Current estimated position: None" not in diagnostics_text
 
 
+async def test_copy_diagnostics_translates_the_primary_status_details_line(
+    hass: HomeAssistant, connected_api: SchellenbergUsbApi
+) -> None:
+    """Regression: the "Details:" row passed last_position["source"]
+    straight to translate_phrase(), whose plain whole-string lookup can
+    never match a value with a device_id/enum/command spliced into it
+    (cover.py's _handle_event() builds exactly that shape) - it silently
+    showed the raw English phrase even with Home Assistant set to German,
+    unlike every other row in this same text. Now routed through
+    translate_position_detail() instead (see that function's own
+    docstring in runtime_translation_text.py, and
+    test_translate_position_detail_translates_the_primary_status_shape in
+    test_runtime_translation_text.py for the same fix covered language by
+    language, independent of this flow).
+    """
+    hass.config.language = "de"
+    entry = _build_hub_entry(hass, connected_api)
+    blind = _add_existing_blind(hass, entry)
+    connected_api.record_position_update(
+        DEVICE_ID,
+        source=f"primary status {DEVICE_ID}/{DEVICE_ENUM} command 00",
+        direction="closing",
+        previous_position=100,
+        new_position=0,
+        status="confirmed",
+        position_source="primary status",
+    )
+
+    result = await _start_reconfigure_flow(hass, entry, blind)
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={"next_step_id": "developer_tools"}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={"next_step_id": "copy_diagnostics"}
+    )
+    assert result["data_schema"] is not None
+    diagnostics_text = result["data_schema"]({})["diagnostics"]
+
+    assert f"Primärstatus {DEVICE_ID}/{DEVICE_ENUM} Befehl 00" in diagnostics_text
+    assert "primary status" not in diagnostics_text
+
+
 def _load_step(language: str, step_id: str) -> dict[str, Any]:
     integration_dir = (
         Path(__file__).parent.parent / "custom_components" / "schellenberg_usb"
@@ -3529,6 +3629,56 @@ def test_did_motor_move_unified_field_replaces_the_old_boolean_everywhere() -> N
 
         options = _load_selector_translations(language)["motor_moved_result"]["options"]
         assert set(options) == {"unselected", "yes", "no", "wrong_motor"}, language
+
+
+def test_test_motor_description_carries_remote_notice_in_every_language() -> None:
+    """test_motor's own description must carry the new "{remote_notice}"
+    placeholder - the workflow-dependent channel-selection/programming-
+    button text added alongside the already-existing "{retry_notice}" -
+    in every one of the four translation files and in strings.json
+    itself, the same way test_calibration_initial_state_forces_an_
+    explicit_choice and test_did_motor_move_unified_field_replaces_the_
+    old_boolean_everywhere above confirm their own cross-language
+    additions. A gap here would otherwise only surface as an unexpanded,
+    literal "{remote_notice}" shown to a person using the affected
+    language - config_flow.py's own _test_motor_placeholders() always
+    supplies the key regardless, so Home Assistant's own placeholder
+    substitution would never raise or warn about it either.
+    """
+    for language in ("strings", "en", "de", "es", "fr"):
+        description = _load_step(language, "test_motor")["description"]
+        assert "{remote_notice}" in description, language
+        assert "{retry_notice}" in description, language
+        assert "{device_id}" in description, language
+        assert "{device_enum}" in description, language
+
+
+def test_strings_json_matches_the_english_translation_file_exactly() -> None:
+    """strings.json and translations/en.json are meant to be kept
+    byte-for-byte identical - this project's own English source and its
+    English translation entry are the same text, maintained as two
+    files rather than one only because Home Assistant expects both to
+    exist.
+
+    `e9d9665` (the now-reverted 4%-offset-logic commit's own bundled
+    "Pair Device" wording change, see CHANGELOG.md) updated strings.json
+    and the `de`/`es`/`fr` translation files but left translations/
+    en.json untouched, so the two silently drifted apart for that one
+    step's own description until strings.json's own wording was later
+    reverted back to match it by coincidence rather than by design.
+    Nothing caught that drift at the time - this test exists so a future
+    edit to one of the pair without the other fails loudly here instead.
+    """
+    integration_dir = (
+        Path(__file__).parent.parent / "custom_components" / "schellenberg_usb"
+    )
+    with (integration_dir / "strings.json").open(encoding="utf-8") as handle:
+        strings_doc = json.load(handle)
+    with (integration_dir / "translations" / "en.json").open(
+        encoding="utf-8"
+    ) as handle:
+        en_doc = json.load(handle)
+    assert strings_doc == en_doc
 
 
 def test_calibration_method_choice_menu_options_capitalization() -> None:

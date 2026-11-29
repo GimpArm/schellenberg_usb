@@ -25,6 +25,7 @@ from custom_components.schellenberg_usb.runtime_translation_text import (
     runtime_translation_text,
     translate_block_reason,
     translate_phrase,
+    translate_position_detail,
     yes_no,
 )
 
@@ -149,11 +150,133 @@ def test_translate_phrase_translates_the_two_previously_missing_phrases() -> Non
             assert translated != phrase, (language, phrase)
 
 
+def test_translate_phrase_translates_the_secondary_activity_phrases() -> None:
+    """Regression: cover.py's _handle_secondary_activity() sets three
+    English phrases whenever a secondary status identity's own frame
+    arrives and this blind's last confirmed direction is toggled as an
+    unconfirmed guess - the short "secondary identity activity"
+    (position_source_kind) and "unconfirmed - direction toggled" (status),
+    plus the longer "secondary identity activity (direction toggled,
+    unconfirmed)" (position_update_source, shown on its own "Details" row
+    in config_flow.py's diagnostics - missed in an earlier pass of this
+    same regression test, which checked only the two short phrases, since
+    nothing else here reads position_update_source). All three must exist
+    in _PHRASE_TRANSLATIONS for de/es/fr, not just English. Same gap
+    test_phrase_translation_keys_match_across_all_languages above cannot
+    catch on its own - see that function's own docstring for why.
+    """
+    for language in ("de", "es", "fr"):
+        hass = _hass_with_language(language)
+        for phrase in (
+            "secondary identity activity",
+            "secondary identity activity (direction toggled, unconfirmed)",
+            "unconfirmed - direction toggled",
+        ):
+            translated = translate_phrase(hass, phrase)
+            assert translated != phrase, (language, phrase)
+
+
 def test_yes_no_translates_both_values_to_spanish() -> None:
     hass = _hass_with_language("es")
 
     assert yes_no(hass, True) == "Sí"
     assert yes_no(hass, False) == "No"
+
+
+# ---------------------------------------------------------------------------
+# translate_position_detail(): the "Details:" row of a position update.
+# Unlike translate_phrase()'s flat lookup, cover.py's _handle_event() and
+# _handle_secondary_activity() each splice a device_id/enum and/or the raw
+# command byte into an otherwise-fixed English sentence, so no dictionary
+# key can ever match the whole string - this recomposes it from the fixed
+# words instead, leaving the interpolated values untouched.
+# ---------------------------------------------------------------------------
+
+
+def test_translate_position_detail_translates_the_primary_status_shape() -> None:
+    """Regression: config_flow.py's copy-diagnostics "Details:" row showed
+    this exact shape - "primary status 03DACC/0E command 00" - untranslated
+    in German even with Home Assistant set to German, because
+    translate_phrase()'s whole-string lookup can't match a value with a
+    device_id/enum/command spliced into it. device_id, enum, and the raw
+    command byte stay untouched either way - consistent with this same
+    diagnostics text's own "Befehl"/"comando"/"commande" rows, which label
+    the raw byte rather than translate it.
+    """
+    assert (
+        translate_position_detail(
+            _hass_with_language("de"), "primary status 03DACC/0E command 00"
+        )
+        == "Primärstatus 03DACC/0E Befehl 00"
+    )
+    assert (
+        translate_position_detail(
+            _hass_with_language("es"), "primary status 03DACC/0E command 00"
+        )
+        == "estado primario 03DACC/0E comando 00"
+    )
+    assert (
+        translate_position_detail(
+            _hass_with_language("fr"), "primary status 03DACC/0E command 00"
+        )
+        == "état principal 03DACC/0E commande 00"
+    )
+
+
+def test_translate_position_detail_translates_the_secondary_decoded_shape() -> None:
+    """Mirrors the primary-status case above for
+    _handle_secondary_activity()'s own "reliably decoded" shape - the
+    branch taken once a secondary identity's frame decodes to a known
+    move/stop value, not its toggle-guess fallback (which already uses the
+    plain, already-translatable "secondary identity activity (direction
+    toggled, unconfirmed)" phrase - see
+    test_translate_phrase_translates_the_secondary_activity_phrases above).
+    """
+    detail = "secondary identity activity (reliably decoded) command 01"
+    assert translate_position_detail(_hass_with_language("de"), detail) == (
+        "Aktivität der sekundären Identität (zuverlässig dekodiert) Befehl 01"
+    )
+    assert translate_position_detail(_hass_with_language("es"), detail) == (
+        "actividad de la identidad secundaria (decodificada de forma fiable) comando 01"
+    )
+    assert translate_position_detail(_hass_with_language("fr"), detail) == (
+        "activité de l'identité secondaire (décodée de manière fiable) commande 01"
+    )
+
+
+def test_translate_position_detail_leaves_english_unchanged() -> None:
+    hass = _hass_with_language("en")
+
+    assert (
+        translate_position_detail(hass, "primary status 03DACC/0E command 00")
+        == "primary status 03DACC/0E command 00"
+    )
+    assert (
+        translate_position_detail(
+            hass, "secondary identity activity (reliably decoded) command 01"
+        )
+        == "secondary identity activity (reliably decoded) command 01"
+    )
+
+
+def test_translate_position_detail_falls_back_for_unmatched_values() -> None:
+    """Every other, already-static position_update_source value (e.g.
+    "Developer Tools manual position sync", or the secondary toggle-guess
+    phrase) matches neither shape and must behave exactly like a plain
+    translate_phrase() call did before this function existed - including
+    passing an unrecognized future value through unchanged.
+    """
+    hass = _hass_with_language("de")
+
+    assert translate_position_detail(
+        hass, "Developer Tools manual position sync"
+    ) == translate_phrase(hass, "Developer Tools manual position sync")
+    assert translate_position_detail(
+        hass, "secondary identity activity (direction toggled, unconfirmed)"
+    ) == translate_phrase(
+        hass, "secondary identity activity (direction toggled, unconfirmed)"
+    )
+    assert translate_position_detail(hass, "some future detail") == "some future detail"
 
 
 # ---------------------------------------------------------------------------

@@ -198,7 +198,7 @@ def test_summarize_status_discovery_frames_prefers_phase_confirmed_group() -> No
     strong evidence of being this blind's own motor; weighting by that
     match lets a single ordinary calibration cycle resolve the right
     status identity even when a noisier, unrelated device on the same
-    stick (e.g. one of several Gurtwickler sharing it) happens to
+    stick (e.g. one of several electric strap winders sharing it) happens to
     transmit *more* raw frames during the same window - without asking
     the person to cycle the blind extra times to get a reliable reading.
 

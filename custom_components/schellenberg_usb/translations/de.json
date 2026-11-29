@@ -84,7 +84,7 @@
         },
         "test_motor": {
           "title": "Motorbefehl testen",
-          "description": "Wählen Sie eine Rollladenfahrtrichtung und drücken Sie dann Test: Der Rollladen bewegt sich kurz in diese Rollladenfahrtrichtung und stoppt danach automatisch wieder. Angesprochen wird das Gerät {device_id}/{device_enum}. Beobachten Sie dabei den Rollladen {retry_notice}.",
+          "description": "{remote_notice} Wählen Sie eine Rollladenfahrtrichtung und drücken Sie dann Test: Der Rollladen bewegt sich kurz in diese Rollladenfahrtrichtung und stoppt danach automatisch wieder. Angesprochen wird das Gerät {device_id}/{device_enum}. Beobachten Sie dabei den Rollladen {retry_notice}. Drücken Sie anschließend die Programmiertaste erneut, um die Kopplung abzuschließen.",
           "data": {
             "test_direction": "Welche Rollladenfahrtrichtung soll getestet werden?"
           },
@@ -217,7 +217,7 @@
         "invalid_travel_time": "Die Laufzeit muss größer als null sein.",
         "already_configured": "Dieses Gerät ist bereits konfiguriert.",
         "initial_state_required": "Bitte wählen Sie aus, ob der Rollladen aktuell vollständig geöffnet oder vollständig geschlossen ist, bevor Sie fortfahren.",
-        "test_direction_required": "Bitte wählen Sie aus, welche Rolladenfahrtrichtung getestet werden soll, bevor Sie fortfahren.",
+        "test_direction_required": "Bitte wählen Sie aus, welche Rollladenfahrtrichtung getestet werden soll, bevor Sie fortfahren.",
         "motor_moved_result_required": "Bitte wählen Sie aus, was beim Testlauf passiert ist, bevor Sie fortfahren.",
         "calibration_timeout": "Der Kalibrierungstimer ist abgelaufen. Der Rollladen hat mehr als 2 Minuten für die Bewegung benötigt. Bitte überprüfen Sie das Gerät und versuchen Sie es erneut.",
         "calibration_start_timeout": "Zeitüberschreitung beim Warten auf die Bewegung des Rollladens. Bitte stellen Sie sicher, dass das Gerät ordnungsgemäß angeschlossen ist, und versuchen Sie es erneut.",

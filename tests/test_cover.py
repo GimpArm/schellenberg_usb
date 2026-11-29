@@ -7,22 +7,34 @@ async_write_ha_state() is stubbed out because these tests assert on command
 dispatch, not on the entity's reported state, and a bare entity built this
 way was never handed a real entity platform to write state through.
 
-The final section (test_async_setup_entry_...) is the one exception: it
-drives the real async_setup_entry() against a MockConfigEntry/ConfigSubentry
-pair, because that function's own job - turning a saved blind subentry into
-a device-registry device plus one SchellenbergCover, and migrating a
+The final section (test_async_setup_entry_...) is one exception: it drives
+the real async_setup_entry() against a MockConfigEntry/ConfigSubentry pair,
+because that function's own job - turning a saved blind subentry into a
+device-registry device plus one SchellenbergCover, and migrating a
 pre-stable-ID entity's unique_id when it finds one - cannot be exercised by
 building the entity directly.
+
+test_real_incoming_frame_reaches_a_real_cover_through_the_dispatcher is the
+other: every dispatcher test elsewhere in this file hand-synthesizes the
+signal it asserts on (async_dispatcher_send(hass, f"{SIGNAL_DEVICE_EVENT}_
+...", ...), called directly by the test), which proves the cover reacts
+correctly to that signal but never actually runs api.py's own frame-
+decoding code that is supposed to produce it. That one test instead builds
+its cover with a real SchellenbergUsbApi (connected_api, backed by a
+FakeTransport - see conftest.py) and feeds a real, hardware-captured raw
+frame into its _handle_message(), to exercise the real send-to-receive
+dispatcher contract between the two modules at least once.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from types import MappingProxyType
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock
 
 import pytest
 from homeassistant.components.cover import ATTR_CURRENT_POSITION, ATTR_POSITION
@@ -34,7 +46,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.schellenberg_usb.api import StopOutcome
+from custom_components.schellenberg_usb.api import SchellenbergUsbApi, StopOutcome
 from custom_components.schellenberg_usb.const import (
     AUTO_STOP_CONFIRMATION_BACKSTOP_SECONDS,
     CMD_DOWN,
@@ -53,6 +65,7 @@ from custom_components.schellenberg_usb.const import (
     EVENT_STARTED_MOVING_DOWN,
     EVENT_STARTED_MOVING_UP,
     EVENT_STOPPED,
+    EXTERNAL_MOVE_START_LATENCY_SECONDS,
     POSITION_UPDATE_LOOP_TIMEOUT_SECONDS,
     SIGNAL_DEVICE_EVENT,
     STATUS_IDENTITY_SOURCE_UNKNOWN,
@@ -121,6 +134,9 @@ def _build_cover(hass: HomeAssistant, api: Any, **overrides: Any) -> Schellenber
     # its own value (before *or* after calling this helper).
     if isinstance(api, MagicMock) and isinstance(api.move_lock_busy, MagicMock):
         api.move_lock_busy = False
+    # control_blind_stop()'s own acked_at_out needs no default here: a
+    # bare AsyncMock(return_value=...) never touches the list a caller
+    # passes in, so it stays empty by itself.
     return cover
 
 
@@ -167,6 +183,101 @@ async def test_async_close_cover_sends_down_via_control_blind_with_retry(
     api.control_blind_with_retry.assert_awaited_once_with(
         cover._command_enum, CMD_DOWN, device_id=cover._command_device_id
     )
+
+
+async def test_async_open_cover_cancels_a_pending_move_first(
+    hass: HomeAssistant,
+) -> None:
+    """A new open must end a prior stop's own now-detached resend task.
+
+    Regression guard, mirroring test_async_stop_cover_cancels_a_pending_
+    move_for_this_device_first: control_blind_stop()'s own best-effort
+    extra resends now run in a detached background task that can still
+    be in flight after a stop has already returned (see that method's own
+    docstring in api.py) - without this call, one of those resends could
+    land after this new open has already started and silently re-stop it.
+    """
+    call_order: list[str] = []
+
+    def _record_cancel(_device_id: str) -> None:
+        call_order.append("cancel")
+
+    async def _record_retry(*_args: object, **_kwargs: object) -> bool:
+        call_order.append("open")
+        return True
+
+    api = MagicMock()
+    api.cancel_pending_move = Mock(side_effect=_record_cancel)
+    api.control_blind_with_retry = AsyncMock(side_effect=_record_retry)
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+
+    await cover.async_open_cover()
+
+    api.cancel_pending_move.assert_called_once_with(cover._command_device_id)
+    assert call_order == ["cancel", "open"]
+
+
+async def test_async_close_cover_cancels_a_pending_move_first(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors test_async_open_cover_cancels_a_pending_move_first."""
+    call_order: list[str] = []
+
+    def _record_cancel(_device_id: str) -> None:
+        call_order.append("cancel")
+
+    async def _record_retry(*_args: object, **_kwargs: object) -> bool:
+        call_order.append("close")
+        return True
+
+    api = MagicMock()
+    api.cancel_pending_move = Mock(side_effect=_record_cancel)
+    api.control_blind_with_retry = AsyncMock(side_effect=_record_retry)
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+
+    await cover.async_close_cover()
+
+    api.cancel_pending_move.assert_called_once_with(cover._command_device_id)
+    assert call_order == ["cancel", "close"]
+
+
+async def test_async_open_cover_sets_the_last_confirmed_direction(
+    hass: HomeAssistant,
+) -> None:
+    """Seeds _last_confirmed_direction (see its own comment in __init__) so
+    a later secondary-identity guess has a real direction to toggle from -
+    and clears any guess a previous, never-confirmed session left behind,
+    the same as _handle_event()'s own STARTED_MOVING branch does for a
+    primary identity's echo.
+    """
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=True)
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._position_tracking_is_guessed = True
+
+    await cover.async_open_cover()
+
+    assert cover._last_confirmed_direction == "opening"
+    assert cover._position_tracking_is_guessed is False
+
+
+async def test_async_close_cover_sets_the_last_confirmed_direction(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors test_async_open_cover_sets_the_last_confirmed_direction."""
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=True)
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._position_tracking_is_guessed = True
+
+    await cover.async_close_cover()
+
+    assert cover._last_confirmed_direction == "closing"
+    assert cover._position_tracking_is_guessed is False
 
 
 async def test_async_open_cover_raises_when_control_blind_with_retry_fails(
@@ -635,6 +746,72 @@ async def test_has_live_tracking_in_direction_false_for_opposite_direction(
     assert cover._has_live_tracking_in_direction(opening=True) is True
 
 
+async def test_has_live_guessed_tracking_in_direction_false_when_not_moving(
+    hass: HomeAssistant,
+) -> None:
+    """A fresh/idle cover has no live guessed tracking in either direction."""
+    cover = _build_cover(hass, MagicMock())
+
+    assert cover._has_live_guessed_tracking_in_direction(opening=True) is False
+    assert cover._has_live_guessed_tracking_in_direction(opening=False) is False
+
+
+async def test_has_live_guessed_tracking_in_direction_false_when_reliably_tracked(
+    hass: HomeAssistant,
+) -> None:
+    """The mirror image of _has_live_tracking_in_direction(): this method
+    must return False for exactly the state the other one returns True
+    for, and vice versa - a reliably tracked (not guessed) move in this
+    direction is not a live guess.
+    """
+    cover = _build_cover(hass, MagicMock())
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    cover._position_update_task = fake_task
+    cover._attr_is_closing = True
+    cover._move_start_time = 1234.5
+    cover._move_start_position = 73
+    cover._position_tracking_is_guessed = False
+
+    assert cover._has_live_tracking_in_direction(opening=False) is True
+    assert cover._has_live_guessed_tracking_in_direction(opening=False) is False
+
+
+async def test_has_live_guessed_tracking_in_direction_false_for_opposite_direction(
+    hass: HomeAssistant,
+) -> None:
+    """Live guessed tracking while opening must not count as live guessed
+    tracking for closing.
+    """
+    cover = _build_cover(hass, MagicMock())
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    cover._position_update_task = fake_task
+    cover._attr_is_opening = True
+    cover._move_start_time = 1234.5
+    cover._move_start_position = 27
+    cover._position_tracking_is_guessed = True
+
+    assert cover._has_live_guessed_tracking_in_direction(opening=False) is False
+    assert cover._has_live_guessed_tracking_in_direction(opening=True) is True
+
+
+async def test_has_live_guessed_tracking_in_direction_false_when_task_already_done(
+    hass: HomeAssistant,
+) -> None:
+    """A finished tracking task is not live guessed tracking either."""
+    cover = _build_cover(hass, MagicMock())
+    fake_task = MagicMock()
+    fake_task.done.return_value = True
+    cover._position_update_task = fake_task
+    cover._attr_is_closing = True
+    cover._move_start_time = 1234.5
+    cover._move_start_position = 73
+    cover._position_tracking_is_guessed = True
+
+    assert cover._has_live_guessed_tracking_in_direction(opening=False) is False
+
+
 async def test_async_open_cover_redundant_resend_restarts_tracking_if_cleared(
     hass: HomeAssistant,
 ) -> None:
@@ -718,6 +895,178 @@ async def test_async_close_cover_redundant_resend_raises_if_cleared_during_faile
         await cover.async_close_cover()
 
 
+async def test_async_open_cover_takes_over_a_live_guessed_session(
+    hass: HomeAssistant,
+) -> None:
+    """Regression, found in review: _has_live_tracking_in_direction() used
+    to read True for a still-unconfirmed _handle_secondary_activity() guess
+    too (same is_opening/task-alive/baseline shape as a real move), so a
+    real Home Assistant command arriving in the same direction as a live
+    guess was wrongly treated as the redundant resend the two tests above
+    exist for - skipping the exact block that confirms
+    _last_confirmed_direction and clears _position_tracking_is_guessed.
+    Worse, a set_cover_position() call lands with _preserve_target=True,
+    arming self._target_position on that same still-guessed, still-"skipped"
+    session - reaching the loop's explicit-target branch, which (unlike its
+    two plain open/close-to-endstop siblings) has no guess guard of its own,
+    and would persist the guess's own never-confirmed outcome as durable
+    (see test_async_set_cover_position_takes_over_a_live_guessed_session
+    below for that exact path). Fixed by excluding a guessed session from
+    _has_live_tracking_in_direction() entirely, so a real command arriving
+    now tears the guess down and starts a fresh, confirmed session instead
+    of skipping the reset.
+    """
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=True)
+    cover = _build_cover(hass, api)
+    cover._async_cancel_position_tracking = AsyncMock()  # type: ignore[method-assign]
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    cover._position_update_task = fake_task
+    cover._attr_is_opening = True
+    cover._move_start_time = 1234.5
+    cover._move_start_position = 27
+    cover._last_confirmed_direction = "closing"
+    cover._position_tracking_is_guessed = True
+
+    await cover.async_open_cover()
+
+    cover._async_cancel_position_tracking.assert_awaited_once()
+    cover._start_position_tracking.assert_called_once_with()
+    assert cover._last_confirmed_direction == "opening"
+    assert cover._position_tracking_is_guessed is False
+
+
+async def test_async_close_cover_takes_over_a_live_guessed_session(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors test_async_open_cover_takes_over_a_live_guessed_session."""
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=True)
+    cover = _build_cover(hass, api)
+    cover._async_cancel_position_tracking = AsyncMock()  # type: ignore[method-assign]
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    cover._position_update_task = fake_task
+    cover._attr_is_closing = True
+    cover._move_start_time = 1234.5
+    cover._move_start_position = 73
+    cover._last_confirmed_direction = "opening"
+    cover._position_tracking_is_guessed = True
+
+    await cover.async_close_cover()
+
+    cover._async_cancel_position_tracking.assert_awaited_once()
+    cover._start_position_tracking.assert_called_once_with()
+    assert cover._last_confirmed_direction == "closing"
+    assert cover._position_tracking_is_guessed is False
+
+
+async def test_async_set_cover_position_takes_over_a_live_guessed_session(
+    hass: HomeAssistant,
+) -> None:
+    """End-to-end regression for the exact scenario review found: a
+    set_cover_position() call (e.g. a dashboard slider) landing in the same
+    direction as a live, still-unconfirmed secondary-identity guess - see
+    test_async_open_cover_takes_over_a_live_guessed_session for the full
+    mechanism this closes. Driven through async_set_cover_position() itself,
+    rather than async_open_cover() directly, to prove the fix holds for the
+    exact call path (_preserve_target=True) the bug was found against.
+    """
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=True)
+    cover = _build_cover(hass, api)
+    cover._async_cancel_position_tracking = AsyncMock()  # type: ignore[method-assign]
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    cover._position_update_task = fake_task
+    cover._attr_is_opening = True
+    cover._move_start_time = 1234.5
+    cover._move_start_position = 40
+    cover._attr_current_cover_position = 40
+    cover._last_confirmed_direction = "closing"
+    cover._position_tracking_is_guessed = True
+
+    await cover.async_set_cover_position(**{ATTR_POSITION: 100})
+
+    assert cover._target_position == 100
+    cover._async_cancel_position_tracking.assert_awaited_once()
+    assert cover._last_confirmed_direction == "opening"
+    assert cover._position_tracking_is_guessed is False
+
+
+async def test_async_open_cover_clears_guessed_flag_even_if_the_takeover_write_fails(
+    hass: HomeAssistant,
+) -> None:
+    """Regression, found in a second review of the fix above: resetting
+    _position_tracking_is_guessed only in the take-over block further down
+    (reached only once the write below actually succeeds) left it stuck
+    True whenever a live guess lost the race against a failed write -
+    _async_cancel_position_tracking() tears the task down but never
+    touches this flag itself, and with the task gone nothing was left to
+    clear it afterwards either. Not a durable-write risk by itself -
+    nothing here ever sets durable=True while it is still True - but a
+    stale True could later make an unrelated, genuine EVENT_STOPPED
+    discard a known position to unknown for no reason (see
+    _handle_event()'s own guard on this same flag). Fixed by resetting it
+    unconditionally right alongside the unconditional
+    _async_cancel_position_tracking() call, before the write is even
+    attempted, rather than only in the take-over block.
+    """
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=False)
+    api.transmit_block_reason = "disconnected"  # stable code, see api.py
+    cover = _build_cover(hass, api)
+    cover._async_cancel_position_tracking = AsyncMock()  # type: ignore[method-assign]
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    cover._position_update_task = fake_task
+    cover._attr_is_opening = True
+    cover._move_start_time = 1234.5
+    cover._move_start_position = 27
+    cover._position_tracking_is_guessed = True
+
+    with pytest.raises(HomeAssistantError):
+        await cover.async_open_cover()
+
+    assert cover._position_tracking_is_guessed is False
+
+
+async def test_async_close_cover_clears_guessed_flag_even_if_the_takeover_write_fails(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors
+    test_async_open_cover_clears_guessed_flag_even_if_the_takeover_write_fails.
+    """
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=False)
+    api.transmit_block_reason = "disconnected"  # stable code, see api.py
+    cover = _build_cover(hass, api)
+    cover._async_cancel_position_tracking = AsyncMock()  # type: ignore[method-assign]
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    cover._position_update_task = fake_task
+    cover._attr_is_closing = True
+    cover._move_start_time = 1234.5
+    cover._move_start_position = 73
+    cover._position_tracking_is_guessed = True
+
+    with pytest.raises(HomeAssistantError):
+        await cover.async_close_cover()
+
+    assert cover._position_tracking_is_guessed is False
+
+
 async def test_async_stop_cover_sends_stop_via_control_blind_stop(
     hass: HomeAssistant,
 ) -> None:
@@ -744,7 +1093,7 @@ async def test_async_stop_cover_sends_stop_via_control_blind_stop(
     await cover.async_stop_cover()
 
     api.control_blind_stop.assert_awaited_once_with(
-        cover._command_enum, device_id=cover._command_device_id
+        cover._command_enum, device_id=cover._command_device_id, acked_at_out=ANY
     )
     api.control_blind.assert_not_awaited()
 
@@ -994,6 +1343,485 @@ async def test_async_stop_cover_freezes_position_from_elapsed_time_after_stop_re
     assert cover._attr_current_cover_position == 97
     assert cover._attr_is_closing is False
     assert cover._move_start_time is None
+
+
+async def test_async_stop_cover_reports_the_move_start_as_previous_position(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression - the same fix as _apply_decoded_event()'s own STOPPED
+    branch (test_handle_event_stopped_uses_the_move_start_position_as_
+    previous), reached via a different trigger: a stop issued by Home
+    Assistant itself (the normal cover card's Stop button, or a script or
+    automation calling cover.stop_cover) runs through this method, never
+    through a STOPPED echo's own _apply_decoded_event() branch - so the
+    same previous_position staleness (diagnostics only ever keeps the
+    single most recent record per device, and the live loop's own
+    elapsed-time ticks had already overwritten it well before this stop
+    even landed) needed its own, separate fix here too. previous_position
+    now reads self._move_start_position - where this move actually began -
+    instead of the live estimate's own last tick taken just before this
+    same call's own _update_position() recomputes it.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 83
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+
+    clock.advance(3.3)  # 16.5% of the 20s close travel time: 100 - 16.5 -> 83
+    await cover.async_stop_cover()
+
+    assert cover._attr_current_cover_position == 83
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        source=cover._position_update_source,
+        direction="closing",
+        previous_position=100,
+        new_position=83,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=cover._position_confirmed_since_restart,
+        status="estimated",
+    )
+
+
+async def test_async_stop_cover_reports_opening_as_the_executed_direction(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mirrors the closing case in test_async_stop_cover_reports_the_move_
+    start_as_previous_position above for the opening direction, without
+    advancing the clock - the one thing this test is actually about is the
+    direction label itself, not the frozen-position arithmetic the other
+    test already covers.
+
+    direction="stop" used to be a hardcoded literal in this method,
+    unconditional regardless of which way the blind had actually been
+    moving - same bug, same fix, as _apply_decoded_event()'s own STOPPED
+    branch, applied here separately since neither branch calls the other.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api, device_data={CONF_OPEN_TIME: 20.0})
+    cover._attr_is_opening = True
+    cover._attr_current_cover_position = 50
+    cover._move_start_time = clock()
+    cover._move_start_position = 50
+
+    await cover.async_stop_cover()
+
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        source=cover._position_update_source,
+        direction="opening",
+        previous_position=50,
+        new_position=50,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=cover._position_confirmed_since_restart,
+        status="estimated",
+    )
+
+
+async def test_async_stop_cover_falls_back_to_stop_label_when_idle(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors test_handle_event_stopped_falls_back_to_stop_label_when_idle
+    for this method's own, separate direction/previous_position fix: the
+    "stop" label and previous-equals-new are kept for a stop pressed on an
+    already-stationary cover, with no move in progress to report a
+    direction for and no self._move_start_position to report as
+    "previous".
+    """
+    api = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api)
+    cover._attr_current_cover_position = 50
+
+    await cover.async_stop_cover()
+
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        source=cover._position_update_source,
+        direction="stop",
+        previous_position=50,
+        new_position=50,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=cover._position_confirmed_since_restart,
+        status="estimated",
+    )
+
+
+async def test_async_stop_cover_snaps_a_near_zero_targetless_close_to_zero(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression - mirrors test_handle_event_stopped_snaps_a_near_zero_
+    targetless_close_to_zero for this method's own, separate snap-to-
+    endstop fix: an untargeted Home-Assistant-issued stop landing within
+    NEAR_END_STOP_SNAP_TOLERANCE_PERCENT of 0%, having also started within
+    that same tolerance of 100%, snaps to the exact endstop here too - not
+    only when a hardware echo confirms the equivalent stop.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 100
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+    cover._target_position = None  # a remote/electric strap-winder-driven move
+
+    clock.advance(19.6)  # 98% of the 20s close travel time: lands near 0%
+    await cover.async_stop_cover()
+
+    assert cover._attr_current_cover_position == 0
+    assert cover._attr_is_closed is True
+
+
+async def test_async_stop_cover_snaps_a_near_full_targetless_open_to_100(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mirrors test_async_stop_cover_snaps_a_near_zero_targetless_close_to_
+    zero above for the opening/100% side - confirms was_opening_before_
+    stop/was_closing_before_stop are not swapped relative to each other
+    anywhere in the new check.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api, device_data={CONF_OPEN_TIME: 20.0})
+    cover._attr_is_opening = True
+    cover._attr_current_cover_position = 0
+    cover._move_start_time = clock()
+    cover._move_start_position = 0
+    cover._target_position = None  # a remote/electric strap-winder-driven move
+
+    clock.advance(19.6)  # 98% of the 20s open travel time: lands near 100%
+    await cover.async_stop_cover()
+
+    assert cover._attr_current_cover_position == 100
+    assert cover._attr_is_closed is False
+
+
+async def test_async_stop_cover_does_not_snap_a_close_started_mid_travel(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NEAR_END_STOP_SNAP_TOLERANCE_PERCENT still also requires the move to
+    have *started* near the opposite edge here, even though
+    _apply_decoded_event()'s own STOPPED branch has since dropped that
+    requirement for an untargeted move (see test_handle_event_stopped_
+    snaps_a_near_zero_close_started_mid_travel, and NEAR_END_STOP_SNAP_
+    TOLERANCE_PERCENT's own comment in const.py, for why that branch could
+    relax it and this method deliberately does not): a Home-Assistant-
+    issued stop - this method's own trigger - can genuinely mean "stop
+    deliberately a few percent short of this edge", so starting at 80%
+    (nowhere near the opposite edge, 100%) and landing near 0% must still
+    be left exactly at the raw estimate here, not forced to 0.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 80
+    cover._move_start_time = clock()
+    cover._move_start_position = 80  # nowhere near the opposite edge (100%)
+    cover._target_position = None  # no intermediate target was set for this move
+
+    clock.advance(15.6)  # (80 - 2) / 100 * 20s: estimate lands at ~2%
+    await cover.async_stop_cover()
+
+    assert cover._attr_current_cover_position == 1
+    assert cover._attr_is_closed is False
+
+
+async def test_async_stop_cover_snapped_to_endstop_persists_as_confirmed(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mirrors test_handle_event_stopped_snapped_to_endstop_persists_as_
+    confirmed: an actual endstop snap (see test_async_stop_cover_snaps_a_
+    near_zero_targetless_close_to_zero above) is a genuine confirmation
+    and must refresh CONF_LAST_CONFIRMED_POSITION, unlike the ordinary
+    mid-travel case (test_async_stop_cover_mid_travel_does_not_persist_
+    as_confirmed below).
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 100
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+    cover._target_position = None  # a remote/electric strap-winder-driven move
+
+    clock.advance(19.6)  # 98% of the 20s close travel time: snaps to 0
+    await cover.async_stop_cover()
+
+    assert cover._attr_current_cover_position == 0
+    cover._persist_last_confirmed_position.assert_called_once_with(0)
+
+
+async def test_async_stop_cover_unconfirmed_near_zero_close_does_not_snap_or_persist(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression - found in review: the exact same near-edge/started-near-
+    the-opposite-edge shape that snaps and durably persists on a CONFIRMED
+    outcome (test_async_stop_cover_snaps_a_near_zero_targetless_close_to_
+    zero and test_async_stop_cover_snapped_to_endstop_persists_as_confirmed
+    above) must do neither when the stop itself was never confirmed
+    accepted by the stick - nothing here knows whether the motor actually
+    stopped at all, let alone landed at a true endstop, so the raw,
+    pre-snap elapsed-time estimate must be left exactly as uncertain as any
+    other UNCONFIRMED stop.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.UNCONFIRMED)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 100
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+    cover._target_position = None  # a remote/electric strap-winder-driven move
+
+    clock.advance(19.6)  # identical shape to the CONFIRMED snap test above
+    await cover.async_stop_cover()
+
+    assert cover._attr_current_cover_position == 1  # raw estimate, not snapped to 0
+    assert cover._attr_is_closed is False
+    cover._persist_last_confirmed_position.assert_not_called()
+
+
+async def test_async_stop_cover_mid_travel_does_not_persist_as_confirmed(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mirrors test_handle_event_stopped_mid_travel_does_not_persist_as_
+    confirmed: an ordinary mid-travel stop (the common case - nowhere near
+    either edge) only ever has _update_position()'s raw elapsed-time
+    estimate to report, so it must not durably persist as this blind's
+    own CONF_LAST_CONFIRMED_POSITION backup.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 100
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+    cover._target_position = None
+
+    clock.advance(3.3)  # 16.5% of the 20s close travel time: mid-travel, ~83%
+    await cover.async_stop_cover()
+
+    assert cover._attr_current_cover_position == 83
+    cover._persist_last_confirmed_position.assert_not_called()
+
+
+async def test_async_stop_cover_corrects_for_resend_padding_after_a_confirmed_ack(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reported position must reflect when the stop actually took
+    effect, not whenever control_blind_stop() happens to return.
+
+    Regression coverage for the fix described in this method's own
+    docstring: control_blind_stop() is mocked here to advance the clock
+    twice - once for the stick's own primary-write accept (appending to
+    acked_at_out right there, exactly as the real method does), and
+    again for its own best-effort extra resends, which the real method
+    would spend genuine wall-clock time on after that accept, before
+    ever returning.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+
+    async def fake_control_blind_stop(
+        *_args: object, acked_at_out: list[float] | None = None, **_kwargs: object
+    ) -> StopOutcome:
+        clock.advance(2.0)
+        if acked_at_out is not None:
+            acked_at_out.append(clock())
+        clock.advance(3.0)
+        return StopOutcome.CONFIRMED
+
+    api.control_blind_stop = AsyncMock(side_effect=fake_control_blind_stop)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 10.0})
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 100
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+    cover._target_position = None
+
+    await cover.async_stop_cover()
+
+    # ack (2.0s) + STOP_COMMAND_LATENCY_SECONDS (1.2s) = 3.2s -> 32% of the
+    # 10.0s close time -> 68 in exact math, not the 50 that reading plain
+    # "now" (5.0s) would give - this float chain itself lands a hair under
+    # 68.0, which int() truncates down to 67, still clearly the corrected
+    # answer rather than the uncorrected one - caught by real CI.
+    assert cover._attr_current_cover_position == 67
+
+
+async def test_async_stop_cover_as_of_correction_is_clamped_to_not_read_later_than_now(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The corrected timestamp must never read later than the real "now".
+
+    Companion to test_async_stop_cover_corrects_for_resend_padding_after_
+    a_confirmed_ack above: here control_blind_stop() returns quickly after
+    its own accept - faster than STOP_COMMAND_LATENCY_SECONDS, plausible
+    once a real STOPPED echo cuts its remaining resends short (see that
+    method's own comment on _stop_confirmed_at) - so the ack time plus
+    that allowance would land *after* this call actually returns. The min()
+    clamp in this method's own docstring exists for exactly this, falling
+    back to the same "now" this method always used before this fix.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+
+    async def fake_control_blind_stop(
+        *_args: object, acked_at_out: list[float] | None = None, **_kwargs: object
+    ) -> StopOutcome:
+        clock.advance(2.0)
+        if acked_at_out is not None:
+            acked_at_out.append(clock())
+        clock.advance(0.5)
+        return StopOutcome.CONFIRMED
+
+    api.control_blind_stop = AsyncMock(side_effect=fake_control_blind_stop)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 10.0})
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 100
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+    cover._target_position = None
+
+    await cover.async_stop_cover()
+
+    # Uncorrected "now" (2.5s) -> 75. The ack+latency candidate (3.2s)
+    # would read later than that and is clamped away rather than used.
+    assert cover._attr_current_cover_position == 75
+
+
+async def test_async_stop_cover_each_call_gets_its_own_fresh_acked_at_out(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later stop must never see an earlier stop's own accept time.
+
+    Regression guard for the race a shared, device-keyed dict - what an
+    earlier version of this fix used in api.py, read back only later
+    through a separate getter - could suffer (see control_blind_stop()'s
+    own acked_at_out paragraph there): confirms async_stop_cover() passes
+    a brand new, empty list to every one of its own control_blind_stop()
+    calls, never one left over from an earlier call on this same entity
+    - checked directly on the way in below, not only inferred from the
+    two calls' own, different results.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    seen_lists: list[list[float]] = []
+
+    async def fake_control_blind_stop(
+        *_args: object, acked_at_out: list[float] | None = None, **_kwargs: object
+    ) -> StopOutcome:
+        assert acked_at_out is not None
+        # Never left over from an earlier call.
+        assert acked_at_out == []
+        seen_lists.append(acked_at_out)
+        acked_at_out.append(clock())
+        return StopOutcome.CONFIRMED
+
+    api.control_blind_stop = AsyncMock(side_effect=fake_control_blind_stop)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 10.0})
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 100
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+    cover._target_position = None
+    clock.advance(2.0)
+    await cover.async_stop_cover()
+    assert cover._attr_current_cover_position == 80
+
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 80
+    cover._move_start_time = clock()
+    cover._move_start_position = 80
+    cover._target_position = None
+    clock.advance(1.0)
+    await cover.async_stop_cover()
+    assert cover._attr_current_cover_position == 70
+
+    assert len(seen_lists) == 2
+    assert seen_lists[0] is not seen_lists[1]
+    assert seen_lists == [[1002.0], [1003.0]]
+
+
+async def test_async_stop_cover_unconfirmed_outcome_never_uses_the_ack_time_correction(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """confirmed is this correction's own first condition for a reason.
+
+    Mirrors the identical, separate defensive requirement the endstop-snap
+    condition elsewhere in this same method already has for the same
+    StopOutcome (see this method's own docstring): an UNCONFIRMED outcome
+    must keep reading the position as of "now" even if acked_at_out
+    somehow still ends up with an entry in it - never something the real
+    control_blind_stop() does (see its own docstring), but exercised
+    directly here, with a real gap between the ack and "now" (mirroring
+    the CONFIRMED sibling test above), so this test actually proves the
+    confirmed check rather than relying on the min() clamp alone to make
+    the two cases look the same by coincidence - found in review.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+
+    async def fake_control_blind_stop(
+        *_args: object, acked_at_out: list[float] | None = None, **_kwargs: object
+    ) -> StopOutcome:
+        clock.advance(2.0)
+        if acked_at_out is not None:
+            acked_at_out.append(clock())
+        clock.advance(3.0)
+        return StopOutcome.UNCONFIRMED
+
+    api.control_blind_stop = AsyncMock(side_effect=fake_control_blind_stop)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 10.0})
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 100
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+    cover._target_position = None
+
+    await cover.async_stop_cover()
+
+    # Correct (confirmed gate holds): plain "now" (5.0s elapsed) -> 50.
+    # Without the gate, ack (2.0s) + STOP_COMMAND_LATENCY_SECONDS (1.2s)
+    # = 3.2s elapsed would instead give 68 - a different, wrong number
+    # that proves the gate matters, not a coincidental match.
+    assert cover._attr_current_cover_position == 50
 
 
 async def test_async_stop_cover_fallback_leaves_a_racing_retarget_untouched(
@@ -1740,8 +2568,8 @@ class _LoopKeptRunning(Exception):
     to end the loop once it has proven the point, instead of letting it
     spin forever. Deliberately not asyncio.CancelledError and deliberately
     not delivered through a real task.cancel(): both of those were tried
-    here first and both crashed the pytest-xdist worker running this test
-    in real CI - first as an "ERROR at teardown ... CancelledError", and
+    here first and both crashed the pytest-xdist worker running this test -
+    first as an "ERROR at teardown ... CancelledError", and
     after switching to a genuine task.cancel() on a real
     asyncio.ensure_future() task, as an unrecoverable "[gw3] node down:
     Not properly terminated" with no traceback at all. Either way,
@@ -2298,6 +3126,29 @@ async def test_update_position_estimates_closing_progress_from_elapsed_time(
     assert cover._attr_current_cover_position == 50
 
 
+async def test_update_position_as_of_overrides_what_now_means(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """as_of lets a caller compute the estimate for an earlier moment than
+    the real current time.monotonic() - see async_stop_cover()'s own
+    docstring for why it is the one caller that actually needs this.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 10.0})
+    cover._attr_is_closing = True
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+
+    clock.advance(8.0)
+
+    # Real "now" (8.0s elapsed) would give 20; as_of asks for 3.0s, giving 70.
+    cover._update_position(as_of=clock() - 5.0)
+
+    assert cover._attr_current_cover_position == 70
+
+
 async def test_update_position_holds_at_start_during_the_transmit_dead_time(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2374,8 +3225,9 @@ async def test_update_position_caps_a_closing_estimate_at_an_intermediate_target
     counting past the target, each tick re-recording a position further
     from reality than the blind - which had already stopped - actually
     was: reported directly against a real set_cover_position(93) run
-    whose Entwicklerwerkzeuge page kept counting down well past the
-    target before finally correcting itself once the stop confirmed.
+    whose Entwicklerwerkzeuge (Home Assistant's Developer Tools) page kept
+    counting down well past the target before finally correcting itself
+    once the stop confirmed.
     """
     clock = _FakeClock(1_000.0)
     monkeypatch.setattr(time, "monotonic", clock)
@@ -2423,8 +3275,74 @@ async def test_update_position_is_a_noop_without_a_move_in_progress(
     cover._move_start_time = None
     cover._move_start_position = None
 
-    cover._update_position()
+    assert cover._update_position() is False
+    assert cover._attr_current_cover_position == 42
 
+
+async def test_update_position_returns_true_when_the_position_actually_changes(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression - read by _async_position_update_loop()'s own fallthrough
+    tick to decide whether Home Assistant needs a fresh state write this
+    tick at all (see that loop's own comment). Reuses test_update_
+    position_estimates_opening_progress_from_elapsed_time's own scenario,
+    a real, unambiguous change (0% -> 25%).
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_OPEN_TIME: 20.0})
+    cover._attr_is_opening = True
+    cover._move_start_time = clock()
+    cover._move_start_position = 0
+
+    clock.advance(5.0)  # a quarter of the 20s open travel time
+
+    assert cover._update_position() is True
+    assert cover._attr_current_cover_position == 25
+
+
+async def test_update_position_returns_false_when_the_position_does_not_change(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tick too short to cross even one whole percent leaves the
+    truncated, reported position exactly as it was - must report no
+    change, not a change to the same value.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_OPEN_TIME: 1_000.0})
+    cover._attr_is_opening = True
+    cover._attr_current_cover_position = 0
+    cover._move_start_time = clock()
+    cover._move_start_position = 0
+
+    clock.advance(0.2)  # 0.02% of the 1000s open travel time - rounds to 0
+
+    assert cover._update_position() is False
+    assert cover._attr_current_cover_position == 0
+
+
+async def test_update_position_returns_false_when_neither_opening_nor_closing(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The defensive else-branch (_move_start_time/_move_start_position are
+    set, but _attr_is_opening/_attr_is_closing somehow are not) must
+    report no change either - mirrors the no-move-in-progress case above,
+    for the other early return.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_OPEN_TIME: 20.0})
+    cover._attr_current_cover_position = 42
+    cover._move_start_time = clock()
+    cover._move_start_position = 42
+
+    clock.advance(5.0)
+
+    assert cover._update_position() is False
     assert cover._attr_current_cover_position == 42
 
 
@@ -2495,6 +3413,168 @@ async def test_position_loop_detects_fully_open_by_elapsed_time_alone(
     assert cover._attr_is_closed is False
     assert cover._attr_is_opening is False
     api.control_blind.assert_not_awaited()
+
+
+async def test_position_loop_reaching_zero_while_guessed_falls_back_to_unknown(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mirrors test_position_loop_detects_fully_closed_by_elapsed_time_alone,
+    but for a session _handle_secondary_activity() started as an
+    unconfirmed guess (see self._position_tracking_is_guessed's own comment
+    in __init__): elapsed time alone reaching 0% must never be trusted as a
+    real endstop confirmation for a direction nothing has actually
+    confirmed, unlike the identical timing for a primary-confirmed move
+    just above - falls back to unknown instead, and must never persist as
+    this blind's own CONF_LAST_CONFIRMED_POSITION backup.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+
+    async def advancing_sleep(seconds: float, *_a: object, **_kw: object) -> None:
+        clock.advance(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", advancing_sleep)
+    api = MagicMock()
+    api.control_blind = AsyncMock(return_value=True)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 1.0})
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._position_tracking_is_guessed = True
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 100
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+    cover._target_position = None
+
+    await cover._async_position_update_loop()
+
+    assert cover._attr_current_cover_position is None
+    assert cover._attr_is_closed is None
+    assert cover._attr_is_closing is False
+    assert cover._position_tracking_is_guessed is False
+    cover._persist_last_confirmed_position.assert_not_called()
+
+
+async def test_position_loop_reaching_full_open_while_guessed_falls_back_to_unknown(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mirrors test_position_loop_reaching_zero_while_guessed_falls_back_to_
+    unknown for the opposite direction - the same symmetry
+    test_position_loop_detects_fully_closed/open_by_elapsed_time_alone
+    already have for the confirmed case.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+
+    async def advancing_sleep(seconds: float, *_a: object, **_kw: object) -> None:
+        clock.advance(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", advancing_sleep)
+    api = MagicMock()
+    api.control_blind = AsyncMock(return_value=True)
+    cover = _build_cover(hass, api, device_data={CONF_OPEN_TIME: 1.0})
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._position_tracking_is_guessed = True
+    cover._attr_is_opening = True
+    cover._attr_current_cover_position = 0
+    cover._move_start_time = clock()
+    cover._move_start_position = 0
+    cover._target_position = None
+
+    await cover._async_position_update_loop()
+
+    assert cover._attr_current_cover_position is None
+    assert cover._attr_is_closed is None
+    assert cover._attr_is_opening is False
+    assert cover._position_tracking_is_guessed is False
+    cover._persist_last_confirmed_position.assert_not_called()
+
+
+async def test_position_loop_writes_ha_state_only_when_position_actually_changed(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression - the previous fixed-schedule version (every 5th tick,
+    ~1s, regardless of whether anything had actually changed) is replaced
+    by writing Home Assistant state exactly when self._update_position()
+    reports the position actually changed (see that method's own
+    docstring and this loop's own comment for the full reasoning).
+
+    The scripted advances below (not the real, constant 0.2s every actual
+    tick would pass) land cumulative elapsed time on exact whole-percent
+    boundaries for a 100s close travel time, deliberately avoiding
+    floating-point boundary noise near a `.0`/`.5` split: 1%/2%/3% on
+    ticks 1/3/6 (each a genuine change, since 100/99/98/97 are all
+    distinct), unmoved on ticks 2/4/5 (the clock simply does not advance
+    at all on those, leaving the exact same elapsed time - and so the
+    exact same truncated position - in place). A state write is expected
+    on exactly the three changed ticks - not once at a fixed tick 5
+    regardless, which this same schedule would have landed on a tick
+    where nothing had actually changed at all.
+
+    Runs the loop as its own task and stops it by cancellation once the
+    sixth scripted tick's own body has run, rather than having a seventh
+    asyncio.sleep() call raise _LoopKeptRunning the way every other test
+    in this suite ends an otherwise-endless loop: unlike those other
+    tests, which always raise it from a separately,
+    naturally bounded mock (an API call's own side_effect, say) while
+    asyncio.sleep() itself is stubbed with something unconditionally safe,
+    this test's own scripted_sleep() was the one place in the whole suite
+    that raised _LoopKeptRunning *from* the monkeypatched asyncio.sleep()
+    itself. That keeps raising for *any* later call to it too, not only a
+    theoretical seventh tick - including one made by unrelated teardown
+    machinery still running while this test's own monkeypatch was still
+    in effect - which surfaced as a teardown error with a 920-second
+    "slow task" warning (itself just time.monotonic() being monkeypatched
+    too, confusing asyncio's own duration bookkeeping - harmless noise,
+    not the actual failure) rather than a passing test. scripted_sleep()
+    now instead falls through to the real asyncio.sleep() (captured below,
+    before monkeypatching, as real_sleep) for any call beyond the six
+    scripted ticks, which is always safe to call however many more times -
+    this test's own polling loop just below uses that same real_sleep()
+    to wait for the sixth tick's body without needing it itself.
+    """
+    clock = _FakeClock(1_000.0)
+    # One entry consumed per asyncio.sleep() call below, in order - not
+    # the real, constant 0.2s each one actually requests (see this test's
+    # own docstring for why).
+    advances = [1.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+    tick_count = 0
+    real_sleep = asyncio.sleep
+
+    async def scripted_sleep(delay: float, *args: object, **kwargs: object) -> None:
+        nonlocal tick_count
+        if tick_count < len(advances):
+            clock.advance(advances[tick_count])
+            tick_count += 1
+            return
+        # Beyond the six scripted ticks - see this test's own docstring
+        # for why this falls through to the real sleep instead of raising.
+        await real_sleep(delay, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "sleep", scripted_sleep)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 100.0})
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 100
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+    cover._target_position = None
+
+    task = asyncio.ensure_future(cover._async_position_update_loop())
+    # Each of the six scripted ticks above runs its own loop body fully
+    # synchronously once asyncio.sleep() returns (no further await until
+    # the next tick's own sleep call) - so by the time tick_count actually
+    # reaches len(advances), the sixth tick's own body (the one this test
+    # asserts on) is already done, however many real_sleep(0) rounds that
+    # takes to observe from out here.
+    while tick_count < len(advances):
+        await real_sleep(0)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    assert cover._attr_current_cover_position == 97
+    assert cover.async_write_ha_state.call_count == 3  # type: ignore[attr-defined]
 
 
 async def test_waiting_for_full_travel_resync_holds_until_the_full_travel_time_elapses(
@@ -2635,6 +3715,67 @@ async def test_handle_event_respects_invert_direction_for_the_physical_signal(
     assert cover._attr_is_opening is False
 
 
+async def test_handle_event_started_moving_backdates_start_time_when_genuinely_idle(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A genuinely externally-triggered move - the only kind a fresh, idle
+    cover's own _handle_event() can be reporting (see _apply_decoded_
+    event()'s own docstring on genuinely_idle) - must have its own
+    _move_start_time backdated by EXTERNAL_MOVE_START_LATENCY_SECONDS, not
+    left at the plain "now" an HA-issued command's own confirming echo
+    keeps.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 30
+
+    cover._handle_event(EVENT_STARTED_MOVING_UP)
+
+    assert cover._move_start_time == clock() - EXTERNAL_MOVE_START_LATENCY_SECONDS
+
+
+async def test_handle_event_started_moving_backdates_start_time_in_either_direction(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mirrors the test above for EVENT_STARTED_MOVING_DOWN: the offset must
+    apply the same way from either direction, since this branch runs the
+    identical code path for both, with nothing direction-specific in it.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 70
+
+    cover._handle_event(EVENT_STARTED_MOVING_DOWN)
+
+    assert cover._move_start_time == clock() - EXTERNAL_MOVE_START_LATENCY_SECONDS
+
+
+async def test_handle_event_started_moving_does_not_backdate_an_in_flight_command(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The offset above must never apply to a Home Assistant-issued move:
+    genuinely_idle is False as soon as a command of ours is in flight (see
+    that flag's own comment) - exactly the case this guards against.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 30
+    cover._command_in_flight = True
+
+    cover._handle_event(EVENT_STARTED_MOVING_UP)
+
+    assert cover._move_start_time == clock()
+
+
 async def test_handle_event_stopped_freezes_the_estimated_position(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2655,6 +3796,177 @@ async def test_handle_event_stopped_freezes_the_estimated_position(
     assert cover._attr_current_cover_position == 45
     assert cover._attr_is_opening is False
     assert cover._attr_is_closing is False
+
+
+async def test_handle_event_stopped_uses_the_move_start_position_as_previous(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression, reported directly against a real diagnostics screenshot:
+    a move that had genuinely traveled from 100% down to 83% still showed
+    "Vorherige Position: 83%, Neue Position: 83%" in the copy-diagnostics
+    text's "Details:" section. Diagnostics only ever keeps the single most
+    recent record per device (api.get_last_position_update()), and the
+    live loop's own intermediate per-percent ticks (_update_position(),
+    called every 0.2s throughout the move) already overwrite that record
+    on every whole-percent change - so by the time a STOPPED confirmation
+    lands, self._attr_current_cover_position (what previous_position used
+    to be read from) has almost always already settled on the same value
+    this STOPPED confirmation's own _update_position() call then
+    recomputes, making the one entry a person can actually see look like
+    nothing happened even after a long, genuine move. Contrast
+    test_handle_event_stopped_freezes_the_estimated_position above, which
+    never diverges _attr_current_cover_position from _move_start_position
+    in the first place and so could not have caught this.
+
+    Now reads self._move_start_position instead - set once when the move
+    actually began and left untouched by every intermediate tick since -
+    so the one visible entry spans the whole move instead of just its
+    last, already-settled instant.
+
+    Also asserts direction="closing" rather than the old hardcoded "stop" -
+    a second, unrelated fix reported against the same screenshot (see
+    test_handle_event_stopped_reports_the_direction_that_was_executing
+    below for that fix's own, dedicated coverage of both directions and
+    its one fallback case).
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_closing = True
+    # Mimics the live loop having already ticked the displayed position
+    # down to its final value well before this STOPPED echo arrives - the
+    # exact circumstance that made the bug invisible to a test that keeps
+    # _attr_current_cover_position pinned to _move_start_position throughout.
+    cover._attr_current_cover_position = 83
+    cover._move_start_time = clock()
+    cover._move_start_position = 100
+    cover._target_position = None  # a remote/electric strap-winder-driven move
+
+    clock.advance(3.3)  # 16.5% of the 20s close travel time: 100 - 16.5 -> 83
+    cover._handle_event(EVENT_STOPPED)
+
+    assert cover._attr_current_cover_position == 83
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        source=cover._position_update_source,
+        direction="closing",
+        previous_position=100,
+        new_position=83,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=True,
+        status="confirmed",
+    )
+
+
+async def test_handle_event_stopped_reports_the_direction_that_was_executing(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression, reported alongside the previous_position fix above
+    against the same real diagnostics screenshot: an ordinary,
+    single-direction stop showed "Richtung: Stopp" (direction: stop) -
+    true in the sense that the blind had indeed just stopped, but less
+    informative than it could be, since the blind had in fact just been
+    doing one specific thing (closing, here) right up until this STOPPED
+    landed. direction="stop" used to be a hardcoded literal in this
+    branch, unconditional regardless of which way the blind had actually
+    been moving.
+
+    Now reports "opening"/"closing" instead, captured from
+    self._attr_is_opening/self._attr_is_closing just before this same
+    branch clears both to False further below (see
+    _apply_decoded_event()'s own docstring). Covers the closing
+    direction here;
+    test_handle_event_stopped_reports_opening_as_the_executed_direction
+    below mirrors it for opening, and
+    test_handle_event_stopped_falls_back_to_stop_label_when_idle covers
+    the one case where neither flag is actually set at this point.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 50
+    cover._move_start_time = clock()
+    cover._move_start_position = 50
+    cover._target_position = None  # a remote/electric strap-winder-driven move
+
+    cover._handle_event(EVENT_STOPPED)
+
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        source=cover._position_update_source,
+        direction="closing",
+        previous_position=50,
+        new_position=50,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=True,
+        status="confirmed",
+    )
+
+
+async def test_handle_event_stopped_reports_opening_as_the_executed_direction(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mirrors the closing case in
+    test_handle_event_stopped_reports_the_direction_that_was_executing
+    above for the opening direction.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_OPEN_TIME: 20.0})
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_opening = True
+    cover._attr_current_cover_position = 50
+    cover._move_start_time = clock()
+    cover._move_start_position = 50
+    cover._target_position = None
+
+    cover._handle_event(EVENT_STOPPED)
+
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        source=cover._position_update_source,
+        direction="opening",
+        previous_position=50,
+        new_position=50,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=True,
+        status="confirmed",
+    )
+
+
+async def test_handle_event_stopped_falls_back_to_stop_label_when_idle(
+    hass: HomeAssistant,
+) -> None:
+    """The "stop" label is kept for the one case where neither direction
+    flag is actually set here: a stray or redundant STOPPED landing with
+    no move in progress to report a direction for (see
+    _apply_decoded_event()'s own docstring) - self._move_start_position is
+    also None in this same case, so previous_position falls back to
+    self._attr_current_cover_position too (see the fix just above).
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 50
+
+    cover._handle_event(EVENT_STOPPED)
+
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        source=cover._position_update_source,
+        direction="stop",
+        previous_position=50,
+        new_position=50,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=True,
+        status="confirmed",
+    )
 
 
 async def test_handle_event_stopped_after_backstop_exhaustion_does_not_error(
@@ -2716,7 +4028,7 @@ async def test_handle_event_stopped_cancels_any_pending_move_for_this_device(
     Closes the one source control_blind_with_retry()'s own cancellation
     check (see MOVE_COMMAND_EXTRA_RESENDS's own comment in const.py)
     cannot see on its own: a stop pressed directly on the physical remote
-    or a Gurtwickler winder's own local buttons, which never calls
+    or an electric strap winder's own local buttons, which never calls
     cancel_pending_move() itself since it never goes through this
     integration's own command path. cancel_pending_move() is a no-op
     without a move actually in progress for this device_id (see its own
@@ -2750,7 +4062,7 @@ async def test_handle_event_stopped_snaps_a_near_zero_targetless_close_to_zero(
     at a couple of percent instead of 0%, every time, regardless of how
     directly/quickly it was driven down. An untargeted move
     (_target_position already None, as every remote/
-    wall-switch/Gurtwickler-driven move always is - see EVENT_STARTED_
+    wall-switch/electric strap-winder-driven move always is - see EVENT_STARTED_
     MOVING_DOWN's own handling) landing this close to the edge it was
     already heading toward is this drift, not a deliberate mid-travel
     stop - contrast test_handle_event_stopped_freezes_the_estimated_
@@ -2767,7 +4079,7 @@ async def test_handle_event_stopped_snaps_a_near_zero_targetless_close_to_zero(
     cover._attr_current_cover_position = 100
     cover._move_start_time = clock()
     cover._move_start_position = 100
-    cover._target_position = None  # a remote/Gurtwickler-driven move
+    cover._target_position = None  # a remote/electric strap-winder-driven move
 
     clock.advance(19.6)  # 98% of the 20s close travel time: estimate lands
     # at ~2% (1% once _update_position()'s int() truncates the
@@ -2793,7 +4105,7 @@ async def test_handle_event_stopped_snaps_a_near_full_targetless_open_to_100(
     cover._attr_current_cover_position = 0
     cover._move_start_time = clock()
     cover._move_start_position = 0
-    cover._target_position = None  # a remote/Gurtwickler-driven move
+    cover._target_position = None  # a remote/electric strap-winder-driven move
 
     clock.advance(19.6)  # 98% of the 20s open travel time: estimate lands at 98%
     cover._handle_event(EVENT_STOPPED)
@@ -2802,16 +4114,18 @@ async def test_handle_event_stopped_snaps_a_near_full_targetless_open_to_100(
     assert cover._attr_is_closed is False
 
 
-async def test_handle_event_stopped_does_not_snap_a_near_full_open_started_mid_travel(
+async def test_handle_event_stopped_snaps_a_near_full_open_started_mid_travel(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """NEAR_END_STOP_SNAP_TOLERANCE_PERCENT also requires the move to have
-    *started* near the opposite edge - see its own comment in const.py for
-    the direct user report that caught a first, position-only version of
-    this check. Starting at 20% (nowhere near the opposite edge, 0%) and
-    landing at a deliberately chosen 98% must be left exactly there, not
-    forced to 100% the way test_handle_event_stopped_snaps_a_near_full_
-    targetless_open_to_100 above - which starts at 0% - correctly is.
+    """NEAR_END_STOP_SNAP_TOLERANCE_PERCENT no longer also requires the
+    move to have *started* near the opposite edge - see its own comment in
+    const.py for the direct real-world report this relaxation fixed: an
+    electric strap winder's own up button driven from 68% (nowhere near
+    the opposite edge, 0%) ran the motor to its actual physical end stop,
+    but the dashboard settled at 98%, not 100%. Starting at 20% here and
+    landing at 98% now snaps to 100% too, the same as test_handle_event_
+    stopped_snaps_a_near_full_targetless_open_to_100 above - which starts
+    at 0% - already did before this fix.
     """
     clock = _FakeClock(1_000.0)
     monkeypatch.setattr(time, "monotonic", clock)
@@ -2821,23 +4135,23 @@ async def test_handle_event_stopped_does_not_snap_a_near_full_open_started_mid_t
     cover._attr_is_opening = True
     cover._attr_current_cover_position = 20
     cover._move_start_time = clock()
-    cover._move_start_position = 20  # not near the opposite edge (0%)
-    cover._target_position = None  # a remote/Gurtwickler-driven move
+    cover._move_start_position = 20  # nowhere near the opposite edge (0%)
+    cover._target_position = None  # a remote/electric strap-winder-driven move
 
     clock.advance(15.6)  # (98 - 20) / 100 * 20s: estimate lands at 98%
     cover._handle_event(EVENT_STOPPED)
 
-    assert cover._attr_current_cover_position == 98
+    assert cover._attr_current_cover_position == 100
     assert cover._attr_is_closed is False
 
 
-async def test_handle_event_stopped_does_not_snap_a_near_zero_close_started_mid_travel(
+async def test_handle_event_stopped_snaps_a_near_zero_close_started_mid_travel(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Mirrors test_handle_event_stopped_does_not_snap_a_near_full_open_
-    started_mid_travel above for the closing/near-zero side. Starting at
-    80% (nowhere near the opposite edge, 100%) and landing at a
-    deliberately chosen ~2% must be left there, not forced to 0%.
+    """Mirrors test_handle_event_stopped_snaps_a_near_full_open_started_
+    mid_travel above for the closing/near-zero side. Starting at 80%
+    (nowhere near the opposite edge, 100%) and landing at ~1% now snaps to
+    0% too.
     """
     clock = _FakeClock(1_000.0)
     monkeypatch.setattr(time, "monotonic", clock)
@@ -2847,17 +4161,16 @@ async def test_handle_event_stopped_does_not_snap_a_near_zero_close_started_mid_
     cover._attr_is_closing = True
     cover._attr_current_cover_position = 80
     cover._move_start_time = clock()
-    cover._move_start_position = 80  # not near the opposite edge (100%)
-    cover._target_position = None  # a remote/Gurtwickler-driven move
+    cover._move_start_position = 80  # nowhere near the opposite edge (100%)
+    cover._target_position = None  # a remote/electric strap-winder-driven move
 
     clock.advance(15.6)  # (80 - 2) / 100 * 20s: estimate lands at ~2%
     # (1%, not 2%, once int() truncates the actual binary-float result -
-    # see the sibling snap-to-zero test's own comment above; either way,
-    # within tolerance, and the point here is that it stays un-snapped)
+    # see the sibling snap-to-zero test's own comment above)
     cover._handle_event(EVENT_STOPPED)
 
-    assert cover._attr_current_cover_position == 1
-    assert cover._attr_is_closed is False
+    assert cover._attr_current_cover_position == 0
+    assert cover._attr_is_closed is True
 
 
 async def test_handle_event_stopped_mid_travel_does_not_persist_as_confirmed(
@@ -2865,7 +4178,7 @@ async def test_handle_event_stopped_mid_travel_does_not_persist_as_confirmed(
 ) -> None:
     """Regression guard for a bug an independent review caught before
     v1.6.0 shipped: a mid-travel STOPPED (the common case - any remote/
-    wall-switch/Gurtwickler stop that doesn't land near an edge) only ever
+    wall-switch/electric strap-winder stop that doesn't land near an edge) only ever
     has _update_position()'s raw elapsed-time estimate to report, so it
     must not durably persist as this blind's own CONF_LAST_CONFIRMED_
     POSITION backup (see that constant's own comment in const.py) -
@@ -2909,13 +4222,60 @@ async def test_handle_event_stopped_snapped_to_endstop_persists_as_confirmed(
     cover._attr_current_cover_position = 100
     cover._move_start_time = clock()
     cover._move_start_position = 100
-    cover._target_position = None  # a remote/Gurtwickler-driven move
+    cover._target_position = None  # a remote/electric strap-winder-driven move
 
     clock.advance(19.6)  # 98% of the 20s close travel time: snaps to 0
     cover._handle_event(EVENT_STOPPED)
 
     assert cover._attr_current_cover_position == 0
     cover._persist_last_confirmed_position.assert_called_once_with(0)
+
+
+async def test_handle_event_stopped_while_guessed_falls_back_to_unknown(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A third case alongside the mid-travel/snapped pair above: here the
+    session being stopped was never actually confirmed in the first place
+    - _handle_secondary_activity()'s own toggle guess, never taken over by
+    a real echo (see self._position_tracking_is_guessed's own comment in
+    __init__) - so a real STOPPED landing now can trust neither the snap-
+    to-endstop logic nor a durable write, regardless of where the elapsed-
+    time estimate happens to land. Falls back to unknown instead, the same
+    as every other never-confirmed ending in this module.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._position_tracking_is_guessed = True
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 42
+    cover._move_start_time = clock()
+    cover._move_start_position = 42
+    cover._target_position = None
+
+    clock.advance(19.6)  # 98% of the 20s close travel time: would
+    # otherwise snap to 0, exactly like the confirmed-direction test above
+    cover._handle_event(EVENT_STOPPED)
+
+    assert cover._attr_current_cover_position is None
+    assert cover._attr_is_closed is None
+    assert cover._attr_is_opening is False
+    assert cover._attr_is_closing is False
+    assert cover._position_tracking_is_guessed is False
+    cover._persist_last_confirmed_position.assert_not_called()
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        source=cover._position_update_source,
+        direction="stop",
+        previous_position=42,
+        new_position=None,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=True,
+        status="unconfirmed - direction toggled",
+    )
 
 
 async def test_handle_event_stopped_logs_the_recalculated_position(
@@ -3020,6 +4380,438 @@ async def test_handle_event_ignores_an_unrecognized_event(
 
 
 # ---------------------------------------------------------------------------
+# _handle_secondary_activity(): a secondary status identity's own frame (an
+# additional physical remote/wall-switch paired to the same motor, distinct
+# from whichever identity is trusted as primary). Once _resolve_status_
+# command() (api.py, "Issue #85") decodes this identity's own command byte
+# too, the result is handled exactly like the primary identity's own echo -
+# see _apply_decoded_event() and the five tests directly below: the fourth
+# covers a held button's own repeated frames not rebasing the live estimate
+# (_has_live_tracking_in_direction(), reused from async_open_cover()'s/
+# async_close_cover()'s own redundant-resend handling), and the fifth
+# covers that same check never mistaking a still-live, same-direction
+# guess for one of those repeats. Only when that decode stays unresolved
+# does this fall back to toggling the
+# last REALLY confirmed direction and driving real elapsed-time tracking
+# from the blind's own last known position - never a geometric guess, never
+# surviving a restart; the tests further below cover that fallback. See
+# the method's own docstring in cover.py for the full reasoning.
+# ---------------------------------------------------------------------------
+
+
+async def test_handle_secondary_activity_moving_up_delegates_to_a_confirmed_event(
+    hass: HomeAssistant,
+) -> None:
+    """A secondary identity's frame that _resolve_status_command() DID
+    decode (event is EVENT_STARTED_MOVING_UP, not an opaque literal like the
+    toggle-guess tests below use) must be handled exactly like the primary
+    status identity's own echo - see _apply_decoded_event(), shared by both
+    - rather than falling into the toggle-guess path at all: a confirmed
+    direction and position tracking from the first frame, never a guess
+    later taken over.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 30
+    assert cover._position_tracking_is_guessed is False
+
+    cover._handle_secondary_activity(EVENT_STARTED_MOVING_UP)
+
+    assert cover._attr_is_opening is True
+    assert cover._attr_is_closing is False
+    assert cover._last_confirmed_direction == "opening"
+    assert cover._position_tracking_is_guessed is False
+    assert cover._position_source_kind == "secondary identity activity"
+    assert cover._position_update_source == (
+        "secondary identity activity (reliably decoded) command "
+        f"{EVENT_STARTED_MOVING_UP}"
+    )
+    cover._start_position_tracking.assert_called_once_with()
+
+
+async def test_handle_secondary_activity_stopped_does_not_fall_back_to_unknown(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The regression this whole fix exists for: a real remote-button stop
+    reported through a secondary identity must not leave the dashboard
+    showing "Unbekannt". Mirrors test_handle_event_stopped_freezes_the_
+    estimated_position, but through _handle_secondary_activity(): once
+    _resolve_status_command() has decoded this frame too,
+    _position_tracking_is_guessed is still False here (a move whose own
+    STARTED_MOVING frame decoded would never have set it - see the test
+    above), so _apply_decoded_event()'s EVENT_STOPPED branch never reaches
+    its guessed-session fallback, unlike the old toggle-guess path that
+    could still be caught mid-guess before a primary echo took over.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_OPEN_TIME: 20.0})
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_opening = True
+    cover._attr_current_cover_position = 20
+    cover._move_start_time = clock()
+    cover._move_start_position = 20
+    cover._target_position = None
+    assert cover._position_tracking_is_guessed is False
+
+    clock.advance(5.0)  # a quarter of the 20s open travel time: +25
+    cover._handle_secondary_activity(EVENT_STOPPED)
+
+    assert cover._attr_current_cover_position == 45
+    assert cover._attr_is_opening is False
+    assert cover._attr_is_closing is False
+    assert cover._position_source_kind == "secondary identity activity"
+
+
+async def test_handle_secondary_activity_full_remote_press_never_shows_unknown(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end version of the two tests above: both halves of one real
+    remote-button press - the move-started frame and the later stop frame
+    - arrive through the same secondary identity and both decode (see
+    _resolve_status_command() in api.py). Confirms they actually compose:
+    a move this integration never commanded itself still ends with a real,
+    numeric position, never the guessed-and-then-wiped "Unbekannt" this fix
+    was requested for.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 100
+
+    cover._handle_secondary_activity(EVENT_STARTED_MOVING_DOWN)
+    assert cover._attr_is_closing is True
+    assert cover._position_tracking_is_guessed is False
+
+    clock.advance(10.0)  # halfway through the 20s close travel time
+    cover._handle_secondary_activity(EVENT_STOPPED)
+
+    assert cover._attr_current_cover_position == 41
+    assert cover._attr_current_cover_position is not None
+    assert cover._attr_is_closing is False
+    assert cover._attr_is_opening is False
+
+
+async def test_handle_secondary_activity_repeated_moving_up_does_not_rebase_the_clock(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for a real-world report: a held remote button repeats its
+    own already-decoded frame roughly every 0.1-0.15s (an 8-frame burst over
+    ~0.9s was observed directly), and before this fix, every single repeat
+    unconditionally re-based _move_start_time/_move_start_position to "now".
+    Since repeats like these arrive faster than real elapsed time can
+    accumulate past whatever int() truncates away in _update_position(), the
+    live position estimate got stuck near its starting value for as long as
+    the button stayed held (observed directly: 84% for roughly 1.2s during
+    an up-press). _has_live_tracking_in_direction() - already used by
+    async_open_cover()/async_close_cover() to recognise a redundant resend
+    of an already-in-progress move - now protects this path too: once a
+    frame's own direction is already reliably tracked, a repeat of it no
+    longer rebases the baseline or restarts tracking, the same two things
+    async_open_cover()/async_close_cover() already skip for their own
+    redundant resends - everything else (direction, confirmed-direction,
+    diagnostics) still updates exactly as before, unaffected by this fix.
+    The very first frame still gets EXTERNAL_MOVE_START_LATENCY_SECONDS
+    backdated into its own baseline, exactly like any other genuinely
+    externally-triggered move start (a separate, later fix - see that
+    constant's own comment in const.py); none of the seven repeats that
+    follow ever shift it any further, and the final stop position below
+    is computed from that one, once-backdated baseline over the full,
+    real 7.0s elapsed since the first frame actually arrived.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_OPEN_TIME: 20.0})
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 50
+    cover._target_position = None
+
+    cover._handle_secondary_activity(EVENT_STARTED_MOVING_UP)
+    assert cover._attr_is_opening is True
+    assert cover._move_start_time == 1_000.0 - EXTERNAL_MOVE_START_LATENCY_SECONDS
+    assert cover._move_start_position == 50
+    # Stand-in for the live task _has_live_tracking_in_direction() checks
+    # for - see its own unit tests further up this file.
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    fake_task.cancelling.return_value = False
+    cover._position_update_task = fake_task
+
+    for _ in range(7):
+        clock.advance(0.12)
+        cover._handle_secondary_activity(EVENT_STARTED_MOVING_UP)
+        assert cover._move_start_time == 1_000.0 - EXTERNAL_MOVE_START_LATENCY_SECONDS
+        assert cover._move_start_position == 50
+    cover._start_position_tracking.assert_called_once_with()
+
+    clock.advance(7.0 - 7 * 0.12)
+    cover._handle_secondary_activity(EVENT_STOPPED)
+
+    assert cover._attr_current_cover_position == 93
+
+
+async def test_handle_secondary_activity_confirms_same_direction_guess_unrebased(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: is_redundant_repeat (see the test above) must never
+    mistake a live but still-unconfirmed guess for a redundant repeat of
+    itself just because it already happens to point the same way a
+    newly-decoded frame does - is_opening/is_closing and a live task alone
+    are not enough, _has_live_tracking_in_direction()'s own pre-existing
+    guess exclusion is what keeps this correct (see its own docstring).
+    But that exclusion used to mean this reliably decoded confirmation of
+    the *same* direction was then treated as a genuinely new move instead,
+    rebasing _move_start_time/_move_start_position to this confirmation's
+    own, later moment - losing however much distance the blind had
+    actually (really) travelled under the guess before this echo arrived.
+    _has_live_guessed_tracking_in_direction() now catches exactly this
+    case, so the guess's own original baseline survives untouched. Mirrors
+    test_handle_event_started_moving_takes_over_an_unconfirmed_guess, but
+    for a decoded frame confirming the *same* direction the guess already
+    toggled to, rather than the opposite one - the sub-case this fix's own
+    new code actually changes, and so worth its own direct coverage.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._last_confirmed_direction = "closing"
+    cover._attr_current_cover_position = 42
+
+    cover._handle_secondary_activity("irrelevant")  # guesses "opening"
+    assert cover._attr_is_opening is True
+    assert cover._position_tracking_is_guessed is True
+    assert cover._move_start_position == 42
+    assert cover._move_start_time == 1_000.0
+    # Stand in for what _start_position_tracking() (mocked above) would
+    # have left behind: a live task - without this, _has_live_guessed_
+    # tracking_in_direction() would already be False on the task check
+    # alone and this test would not actually exercise the fix at all.
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    fake_task.cancelling.return_value = False
+    cover._position_update_task = fake_task
+
+    # Real elapsed time passes under the guess before the primary
+    # identity's own echo confirms the same direction the guess already
+    # toggled to.
+    clock.advance(3.0)
+    cover._handle_secondary_activity(EVENT_STARTED_MOVING_UP)
+
+    assert cover._attr_is_opening is True
+    assert cover._position_tracking_is_guessed is False
+    assert cover._last_confirmed_direction == "opening"
+    # The whole point of the fix: the guess's own original baseline
+    # survives this confirmation untouched, instead of being rebased to
+    # now - which would have discarded the 3.0s (and whatever real
+    # distance the blind travelled in that time) that passed under the
+    # guess before this echo arrived.
+    assert cover._move_start_position == 42
+    assert cover._move_start_time == 1_000.0
+    # Confirming an already-tracked guess is not a new move either - the
+    # already-live task is left running, not redundantly restarted.
+    cover._start_position_tracking.assert_called_once_with()
+
+
+async def test_handle_secondary_activity_does_nothing_without_a_confirmed_direction(
+    hass: HomeAssistant,
+) -> None:
+    """Right after a Home Assistant restart - or any run where nothing has
+    really confirmed a direction yet, see _last_confirmed_direction's own
+    comment in __init__ - there is nothing to toggle from. Guessing one
+    from scratch is exactly what this feature must never do.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 50
+    assert cover._last_confirmed_direction is None
+
+    cover._handle_secondary_activity("irrelevant")
+
+    assert cover._attr_is_opening is False
+    assert cover._attr_is_closing is False
+    cover._start_position_tracking.assert_not_called()
+
+
+async def test_handle_secondary_activity_does_nothing_without_a_known_position(
+    hass: HomeAssistant,
+) -> None:
+    """No real position to anchor the live estimate to either - same
+    "never invent a fact" reasoning as the confirmed-direction guard above.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._last_confirmed_direction = "opening"
+    cover._attr_current_cover_position = None
+
+    cover._handle_secondary_activity("irrelevant")
+
+    assert cover._attr_is_opening is False
+    assert cover._attr_is_closing is False
+    cover._start_position_tracking.assert_not_called()
+
+
+async def test_handle_secondary_activity_does_nothing_while_a_real_move_is_live(
+    hass: HomeAssistant,
+) -> None:
+    """A real move - already picked up via _handle_event(), or Home-
+    Assistant-issued - already owns is_opening/is_closing and the tracking
+    loop, and must never be guessed over. This same check also debounces a
+    held remote button's own repeated frames: once a guess itself starts
+    tracking, this is what blocks every later frame of that same burst.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._last_confirmed_direction = "opening"
+    cover._attr_current_cover_position = 50
+    cover._attr_is_closing = True
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    fake_task.cancelling.return_value = False
+    cover._position_update_task = fake_task
+
+    cover._handle_secondary_activity("irrelevant")
+
+    assert cover._attr_is_closing is True
+    assert cover._attr_is_opening is False
+    cover._start_position_tracking.assert_not_called()
+
+
+async def test_handle_secondary_activity_does_nothing_while_a_command_is_in_flight(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors the live-tracking guard above for the window described by
+    self._command_in_flight's own comment in __init__: a set_cover_position()
+    leg's own tracking does not start synchronously, so is_opening/is_closing
+    can already belong to a real, in-flight command before tracking itself
+    is live.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._last_confirmed_direction = "closing"
+    cover._attr_current_cover_position = 50
+    cover._attr_is_opening = True
+    cover._command_in_flight = True
+
+    cover._handle_secondary_activity("irrelevant")
+
+    assert cover._attr_is_opening is True
+    assert cover._attr_is_closing is False
+    cover._start_position_tracking.assert_not_called()
+
+
+async def test_handle_secondary_activity_toggles_from_opening_to_a_guessed_close(
+    hass: HomeAssistant,
+) -> None:
+    """The whole point of this feature: the real last confirmed direction
+    was "opening", so a secondary identity's own frame whose command byte
+    still doesn't decode (an opaque "irrelevant" stands in here for a real
+    one _resolve_status_command() couldn't resolve - see the method's own
+    docstring) toggles the guess to "closing" and drives the same real
+    elapsed-time tracking a primary-confirmed move uses, anchored to the
+    blind's own actual current position. Marked unconfirmed/non-durable
+    throughout - never this blind's own CONF_LAST_CONFIRMED_POSITION backup
+    - until a real echo takes over.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._last_confirmed_direction = "opening"
+    cover._attr_current_cover_position = 42
+
+    cover._handle_secondary_activity("irrelevant")
+
+    assert cover._attr_is_closing is True
+    assert cover._attr_is_opening is False
+    assert cover._target_position is None
+    assert cover._move_start_position == 42
+    assert cover._position_tracking_is_guessed is True
+    cover._start_position_tracking.assert_called_once_with()
+    cover._persist_last_confirmed_position.assert_not_called()
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        source=cover._position_update_source,
+        direction="closing",
+        previous_position=42,
+        new_position=42,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=True,
+        status="unconfirmed - direction toggled",
+    )
+
+
+async def test_handle_secondary_activity_toggles_from_closing_to_a_guessed_open(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors test_handle_secondary_activity_toggles_from_opening_to_a_
+    guessed_close for the opposite direction - the same symmetry the real
+    STARTED_MOVING_UP/DOWN handling above already has.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._last_confirmed_direction = "closing"
+    cover._attr_current_cover_position = 17
+
+    cover._handle_secondary_activity("irrelevant")
+
+    assert cover._attr_is_opening is True
+    assert cover._attr_is_closing is False
+    assert cover._target_position is None
+    assert cover._move_start_position == 17
+    assert cover._position_tracking_is_guessed is True
+    cover._start_position_tracking.assert_called_once_with()
+    cover._persist_last_confirmed_position.assert_not_called()
+
+
+async def test_handle_event_started_moving_takes_over_an_unconfirmed_guess(
+    hass: HomeAssistant,
+) -> None:
+    """The primary identity's own reliably-decoded echo of a move guessed
+    in the *opposite* direction - expected whenever the toggle guess
+    itself turns out to have been wrong, see _handle_secondary_activity()'s
+    own docstring, "Issue #85" - must take over with zero special-casing
+    of its own: overwrite the guessed direction with the real one, clear
+    the guessed flag, and rebase the baseline fresh, exactly like a
+    genuinely new move. Contrast
+    test_handle_secondary_activity_confirms_same_direction_guess_unrebased
+    just above, for the opposite sub-case - the guess turning out to have
+    been right all along - where the baseline must now be kept, not
+    rebased.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._last_confirmed_direction = "opening"
+    cover._attr_current_cover_position = 42
+
+    cover._handle_secondary_activity("irrelevant")  # guesses "closing"
+    assert cover._attr_is_closing is True
+    assert cover._position_tracking_is_guessed is True
+
+    cover._handle_event(EVENT_STARTED_MOVING_UP)  # the real echo: opening
+
+    assert cover._attr_is_opening is True
+    assert cover._attr_is_closing is False
+    assert cover._position_tracking_is_guessed is False
+    assert cover._last_confirmed_direction == "opening"
+
+
+# ---------------------------------------------------------------------------
 # _has_live_position_tracking(): the predicate _handle_event() and
 # _start_position_tracking() both now rely on to tell a position-tracking
 # task that is genuinely still running apart from one merely sitting in
@@ -3080,7 +4872,7 @@ async def test_has_live_position_tracking_true_when_task_is_running(
 
 # ---------------------------------------------------------------------------
 # _handle_event() STARTED_MOVING vs. a stale _target_position: a remote
-# control or wall switch (or an electric Gurtwickler's own local buttons)
+# control or wall switch (or an electric strap winder's own local buttons)
 # drives a move this entity never initiated, so _handle_event() is the
 # *only* signal it ever gets - unlike async_open_cover()/async_close_
 # cover(), it never otherwise gets a chance to clear a target left over
@@ -3102,7 +4894,7 @@ async def test_handle_event_started_moving_clears_stale_target_if_untracked(
     keeps running into, is another). With no position-tracking task yet
     live, a STARTED_MOVING echo can only be *reporting* a move driven
     independently - a paired remote control, a wall switch, or an electric
-    Gurtwickler's own local buttons - never one this entity itself started
+    strap winder's own local buttons - never one this entity itself started
     (see _has_live_position_tracking()'s own docstring for why). Any
     leftover target is therefore stale and must not cut that move short:
     before this fix, _handle_event() never touched _target_position at
@@ -3171,7 +4963,7 @@ async def test_handle_event_during_a_pending_command_does_not_clear_its_target(
     task is still None.
 
     An independent, concurrently-triggered echo (a different remote
-    press, a wall switch, a Gurtwickler's own local buttons) can land at
+    press, a wall switch, an electric strap winder's own local buttons) can land at
     exactly that moment. Checking only _has_live_position_tracking() - as
     the first version of this fix did - would misread that window as
     "nothing of ours is happening" and wrongly null out a target this
@@ -3325,7 +5117,7 @@ async def test_set_cover_position_equal_to_current_while_moving_stops_instead(
     await cover.async_set_cover_position(**{ATTR_POSITION: 50})
 
     api.control_blind_stop.assert_awaited_once_with(
-        cover._command_enum, device_id=cover._command_device_id
+        cover._command_enum, device_id=cover._command_device_id, acked_at_out=ANY
     )
 
 
@@ -3728,6 +5520,80 @@ async def test_added_to_hass_wires_up_the_status_identity_signal(
     await hass.async_block_till_done()
 
     assert cover._attr_is_opening is True
+
+
+async def test_added_to_hass_wires_up_each_secondary_status_identity_signal(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors test_added_to_hass_wires_up_the_status_identity_signal for a
+    secondary identity: its own dispatcher signal must reach
+    _handle_secondary_activity(), not directly _handle_event() - so an
+    identity whose command byte still doesn't decode (like "whatever"
+    here) keeps its own fallback toggle-guess behavior.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api, secondary_status_identities=(("112233", "07"),))
+    cover.async_get_last_state = AsyncMock(  # type: ignore[method-assign]
+        return_value=None
+    )
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._last_confirmed_direction = "closing"
+    cover._attr_current_cover_position = 50
+
+    await cover.async_added_to_hass()
+    async_dispatcher_send(hass, f"{SIGNAL_DEVICE_EVENT}_112233_07", "whatever")
+    await hass.async_block_till_done()
+
+    assert cover._attr_is_opening is True  # toggled from "closing"
+
+
+async def test_real_incoming_frame_reaches_a_real_cover_through_the_dispatcher(
+    hass: HomeAssistant, connected_api: SchellenbergUsbApi
+) -> None:
+    """The one real send-to-receive dispatcher contract test in this
+    project - see this file's own module docstring for why the two tests
+    right above this one do not already cover it.
+
+    "ss238FC96F01260400ED" is copied verbatim from
+    test_handle_message_ss_frame_command_byte_matches_issue_85_capture in
+    test_api.py (a real SmartFriends-box capture): enum=23, device=8FC96F,
+    command byte 01 (CMD_UP/EVENT_STARTED_MOVING_UP). Registering that same
+    device/enum as this cover's primary status identity is what makes
+    connected_api._handle_message() - the exact method
+    SchellenbergProtocol.data_received() calls for every line read off the
+    real serial port - actually send the suffixed SIGNAL_DEVICE_EVENT
+    cover.py's _handle_event() is subscribed to, instead of silently
+    dropping an unregistered frame.
+    """
+    connected_api.register_entity(
+        "8FC96F",
+        "23",
+        "Wohnzimmer Rolladen",
+        command_device_id="8FC96F",
+        command_enum="23",
+    )
+    cover = _build_cover(
+        hass,
+        connected_api,
+        device_id="8FC96F",
+        device_enum="23",
+        device_name="Wohnzimmer Rolladen",
+    )
+    cover.async_get_last_state = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    await cover.async_added_to_hass()
+
+    connected_api._handle_message("ss238FC96F01260400ED")
+    await hass.async_block_till_done()
+
+    assert cover._attr_is_opening is True
+    assert cover._attr_is_closing is False
+    assert cover._position_tracking_is_guessed is False
+    assert cover._position_source_kind == "primary status"
+    assert cover._position_update_source == (
+        f"primary status 8FC96F/23 command {EVENT_STARTED_MOVING_UP}"
+    )
+    cover._start_position_tracking.assert_called_once_with()
 
 
 # ---------------------------------------------------------------------------
