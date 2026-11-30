@@ -450,6 +450,13 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._is_newly_registered_entity = is_newly_registered_entity
         self._move_start_time: float | None = None
         self._move_start_position: int | None = None
+        # Whether self._move_start_time above was backdated by
+        # EXTERNAL_MOVE_START_LATENCY_SECONDS for the move currently
+        # tracked (or being tracked) under it - read by _update_position()
+        # to ramp that backdating in rather than apply it in full from
+        # this move's very first tick. See that constant's own comment in
+        # const.py, and _update_position()'s own docstring, for why.
+        self._move_start_backdated = False
         self._position_update_task: asyncio.Task[None] | None = None
         self._target_position: int | None = None
         # True for the whole async_open_cover()/async_close_cover() body,
@@ -1010,9 +1017,12 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         which sets that timestamp synchronously at command-send time, an
         externally triggered move only reaches this branch once its
         wireless echo has been decoded, systematically later than the
-        blind actually started moving. Applies the same way regardless of
-        direction, since this branch runs the same code path for either
-        one.
+        blind actually started moving. self._move_start_backdated is set
+        alongside it, read by _update_position()'s own ramp rather than
+        applying that backdating in full from this move's very first tick
+        - see that method's own docstring for why. Applies the same way
+        regardless of direction, since this branch runs the same code path
+        for either one.
 
         A STOPPED event that confirms a real, tracked move (not the
         never-actually-confirmed guess discarded to unknown just below)
@@ -1127,6 +1137,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             self._position_tracking_is_guessed = False
             if not is_redundant_repeat and not is_confirming_live_guess:
                 self._move_start_time = time.monotonic()
+                self._move_start_backdated = genuinely_idle
                 if genuinely_idle:
                     # Backdated - see this method's own docstring.
                     self._move_start_time -= EXTERNAL_MOVE_START_LATENCY_SECONDS
@@ -1380,6 +1391,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         # natural endstop.
         self._target_position = None
         self._move_start_time = time.monotonic()
+        self._move_start_backdated = False
         self._move_start_position = self._attr_current_cover_position
         self._position_source_kind = "secondary identity activity"
         self._position_confirmed_since_restart = True
@@ -2110,6 +2122,19 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         travel time; see that method's own docstring for how it derives
         the value - found in review.
 
+        self._move_start_backdated, when set (_apply_decoded_event()'s own
+        STARTED_MOVING branch - see that branch's own docstring), ramps
+        EXTERNAL_MOVE_START_LATENCY_SECONDS's own backdating in over the
+        real time since this move was actually detected, rather than
+        crediting it in full on this move's very first tick - found in
+        review: uncompensated, that instant, fixed credit showed up as a
+        visible jump away from this move's true starting position, and
+        inflated the position a quick stop lands on soon after. Reaches
+        the same total as today's unramped calculation once that many
+        seconds have really passed, so a long move's own final position
+        (EXTERNAL_MOVE_START_LATENCY_SECONDS's original purpose) is
+        unaffected.
+
         Returns whether self._attr_current_cover_position actually changed
         as a result of this call (always False on either early return
         below, since neither one touches it). Read by
@@ -2136,6 +2161,32 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             0.0,
             (as_of if as_of is not None else time.monotonic()) - self._move_start_time,
         )
+        if self._move_start_backdated:
+            # Ramps in rather than applying in full from the very first
+            # tick - see this method's own docstring for why, and for the
+            # long-move case where this converges back to elapsed_time
+            # itself, unchanged. Rounded to microseconds afterward: found
+            # in review - self._move_start_time was itself derived by
+            # subtracting this same EXTERNAL_MOVE_START_LATENCY_SECONDS
+            # from a real time.monotonic() reading, and undoing that
+            # subtraction here does not always land back on exactly the
+            # original value in IEEE-754 floating point, landing a few
+            # ULPs short of - or past - a clean boundary instead;
+            # harmless on its own, but int()'s truncation below can turn
+            # that into a whole extra percent of error at any tick where
+            # the true, unrounded value would otherwise land exactly on
+            # an integer boundary - not only the instant of detection or
+            # this ramp's own boundary, the two points this fix was
+            # first written to make exact. Microsecond precision is many
+            # orders of magnitude finer than this kind of floating-point
+            # noise ever reaches, and many orders of magnitude coarser
+            # than what could ever shift a whole percent of any travel
+            # time this integration supports.
+            elapsed_time = min(
+                elapsed_time,
+                2 * max(0.0, elapsed_time - EXTERNAL_MOVE_START_LATENCY_SECONDS),
+            )
+            elapsed_time = round(elapsed_time, 6)
 
         # Guard against a zero/negative travel time (corrupt or hand-edited
         # config data): dividing by it would raise ZeroDivisionError inside
@@ -2357,6 +2408,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             # an intermediate stop's own trigger instant, already compensated
             # for on purpose, rather than responsiveness on every move.
             self._move_start_time = time.monotonic()
+            self._move_start_backdated = False
             self._start_position_tracking()
         self.async_write_ha_state()
 
@@ -2482,6 +2534,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             # Plain time.monotonic() - see async_open_cover()'s own mirror of
             # this point for why.
             self._move_start_time = time.monotonic()
+            self._move_start_backdated = False
             self._start_position_tracking()
         self.async_write_ha_state()
 

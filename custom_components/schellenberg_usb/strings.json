@@ -84,7 +84,7 @@
         },
         "test_motor": {
           "title": "Test motor command",
-          "description": "{remote_notice} Choose a shutter movement direction and then press Test: The shutter moves briefly in this shutter movement direction and then stops automatically again. This addresses device {device_id}/{device_enum}. Watch the shutter while doing this {retry_notice}. Afterwards, press the programming button again to complete pairing.",
+          "description": "{remote_notice} Choose a shutter movement direction and then press Test: The shutter moves briefly in this shutter movement direction and then stops automatically again. This addresses device {device_id}/{device_enum}. Watch the shutter while doing this.{retry_notice} Afterwards, press the programming button again to complete pairing.",
           "data": {
             "test_direction": "Which shutter movement direction should be tested?"
           },

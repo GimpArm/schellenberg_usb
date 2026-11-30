@@ -84,7 +84,7 @@
         },
         "test_motor": {
           "title": "Tester la commande du moteur",
-          "description": "{remote_notice} Choisissez une direction de mouvement du volet et appuyez sur Tester : le volet se déplace brièvement dans cette direction de mouvement du volet et s'arrête ensuite automatiquement. Cela concerne l'appareil {device_id}/{device_enum}. Observez le volet pendant ce temps {retry_notice}. Appuyez ensuite à nouveau sur le bouton de programmation pour terminer l'appairage.",
+          "description": "{remote_notice} Choisissez une direction de mouvement du volet et appuyez sur Tester : le volet se déplace brièvement dans cette direction de mouvement du volet et s'arrête ensuite automatiquement. Cela concerne l'appareil {device_id}/{device_enum}. Observez le volet pendant ce temps.{retry_notice} Appuyez ensuite à nouveau sur le bouton de programmation pour terminer l'appairage.",
           "data": {
             "test_direction": "Quelle direction de mouvement du volet faut-il tester ?"
           },

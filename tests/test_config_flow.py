@@ -1489,6 +1489,70 @@ async def test_did_motor_move_no_shows_retry_notice_and_lets_person_choose_again
     assert result["description_placeholders"]["retry_notice"]  # type: ignore[index]
 
 
+async def test_test_motor_retry_notice_renders_as_a_clean_sentence_boundary(
+    hass: HomeAssistant,
+    connected_api: SchellenbergUsbApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: the "{retry_notice}" placeholder sat between a trailing
+    space and a period in test_motor's own description template
+    ("...den Rollladen {retry_notice}. Drücken..."), so substituting it
+    produced a stray double space before the period on the first attempt
+    (retry_notice empty) and - since test_motor_retry_notice's own text
+    already ends in its own period - a genuine double period on a retry
+    (retry_notice filled), confirmed directly against a live diagnostics
+    report. The period now sits immediately after the preceding word,
+    before the placeholder, so both cases read as one cleanly punctuated
+    sentence boundary. Checked here against the real, fully substituted
+    string a live flow produces, not just description_placeholders'
+    truthiness (already covered above) - see
+    test_test_motor_retry_notice_template_never_doubles_its_punctuation
+    further down this file for the same defect ruled out in every
+    language.
+    """
+    hass.config.language = "de"
+    entry = _build_hub_entry(hass, connected_api)
+    monkeypatch.setattr(
+        connected_api,
+        "pair_device_and_wait",
+        AsyncMock(return_value=(DEVICE_ID, DEVICE_ENUM)),
+    )
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
+    result = await _start_pairing_flow(hass, entry)
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={CONF_DEVICE_NAME: "Hybrid Blind"}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={"next_step_id": "test_motor"}
+    )
+    template = _load_step("de", "test_motor")["description"]
+
+    rendered = template.format(**result["description_placeholders"])  # type: ignore[arg-type]
+    assert ".." not in rendered
+    assert "  " not in rendered
+    assert "Beobachten Sie dabei den Rollladen. Drücken Sie anschließend" in rendered
+
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={"test_direction": "open"}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={"motor_moved_result": "no"}
+    )
+    assert result["step_id"] == "test_motor"
+
+    rendered = template.format(**result["description_placeholders"])  # type: ignore[arg-type]
+    assert ".." not in rendered
+    assert "  " not in rendered
+    assert (
+        "Beobachten Sie dabei den Rollladen. Der vorherige Versuch hat "
+        "keine Bewegung des Rollladens bestätigt - wählen Sie eine "
+        "Richtung, um es erneut zu versuchen. Drücken Sie anschließend" in rendered
+    )
+
+
 async def test_did_motor_move_false_then_true_on_retry_reaches_test_success(
     hass: HomeAssistant,
     connected_api: SchellenbergUsbApi,
@@ -3651,6 +3715,46 @@ def test_test_motor_description_carries_remote_notice_in_every_language() -> Non
         assert "{retry_notice}" in description, language
         assert "{device_id}" in description, language
         assert "{device_enum}" in description, language
+
+
+async def test_test_motor_retry_notice_template_never_doubles_its_punctuation(
+    hass: HomeAssistant,
+) -> None:
+    """Covers every language for the same defect
+    test_test_motor_retry_notice_renders_as_a_clean_sentence_boundary
+    above confirms end to end for German: with retry_notice empty (a
+    first attempt) the template must still read as one cleanly
+    terminated sentence, and with it filled (a retry) - using each
+    language's own real test_motor_retry_notice text, which already ends
+    in its own period - the template must not duplicate that period or
+    the space around it, the same way
+    test_test_motor_description_carries_remote_notice_in_every_language
+    above confirms the placeholder itself survives in every language.
+    """
+    for language, lookup_language in (
+        ("strings", "en"),
+        ("en", "en"),
+        ("de", "de"),
+        ("es", "es"),
+        ("fr", "fr"),
+    ):
+        hass.config.language = lookup_language
+        template = _load_step(language, "test_motor")["description"]
+        retry_text = runtime_translation_text(hass, "test_motor_retry_notice")
+
+        empty = template.format(
+            retry_notice="", device_id="", device_enum="", remote_notice=""
+        )
+        filled = template.format(
+            retry_notice=" " + retry_text,
+            device_id="",
+            device_enum="",
+            remote_notice="",
+        )
+        assert ".." not in empty, language
+        assert "  " not in empty, language
+        assert ".." not in filled, language
+        assert "  " not in filled, language
 
 
 def test_strings_json_matches_the_english_translation_file_exactly() -> None:

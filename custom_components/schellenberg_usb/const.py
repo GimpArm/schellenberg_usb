@@ -386,11 +386,47 @@ NEAR_END_STOP_SNAP_TOLERANCE_PERCENT = 5
 # have this module's own elapsed-time estimate (and NEAR_END_STOP_SNAP_
 # TOLERANCE_PERCENT's own snap check above) both undercount how far the
 # blind actually travelled, converging on 96-99% instead of the true
-# endstop it had actually reached, exactly as reported. A single fixed
-# value rather than one configurable per device: the lag comes from this
-# module's own decode pipeline, not anything about a specific blind, so
-# one number serves every device alike.
-EXTERNAL_MOVE_START_LATENCY_SECONDS = 1.6
+# endstop it had actually reached, exactly as reported. A single value
+# shared by every device: getting a genuinely per-device number would
+# require an independent, physical ground-truth measurement no part of
+# this module can take on its own, so one measured-as-well-as-possible
+# number has to serve every installation instead. Credited in full the
+# instant this branch runs,
+# rather than ramped in over the real time it claims to cover, this same
+# backdating also produced a second, newly reported symptom: an instant
+# jump away from this move's true starting position on every single
+# externally-triggered move, not only one ending near an endstop, and a
+# position overshot by roughly this fraction of the move's own travel
+# time whenever it was stopped again only moments later.
+# _update_position()'s own ramp (see its docstring) is what actually
+# fixes that - this constant still names the one number that ramp (and
+# the snap check above) both build on.
+#
+# A later real-world report found this value measurably too large for
+# one specific installation, in the opposite direction from the report
+# above: an externally-triggered move stopped (by eye) at a displayed
+# percentage landed consistently short of that percentage in reality -
+# confirmed on both that installation's remote control and its electric
+# strap winder, and directly against a Home-Assistant-issued stop to the
+# identical target on the same blind moments later. Measured concretely
+# on a ~200cm-drop, ~21.9s-close blind: a stop at a displayed 75% landed
+# roughly 10cm - about 5% of this blind's own full travel, ~1.1s of its
+# own close time - short of a dashboard-issued stop to that same 75%,
+# meaning this value had been crediting about 1.1s more than the real
+# decode delay it exists to correct for - the original ~1.6s figure
+# above was a rough, direct read of the full button-press-to-dashboard-
+# update gap; this is a narrower, physically-measured read of what that
+# backdating itself actually needs to cover, and takes precedence over
+# it. Recomputed from that measurement (1.6s less the ~1.1s this report
+# found it crediting in excess): 0.5s - grounded in a real measurement
+# rather than picked arbitrarily, and intended to correct both reports
+# at once rather than trade one for the other, since exactly matching
+# the true delay is what makes this move's own elapsed-time estimate
+# track its real position in the first place, neither over- nor
+# undershooting either endstop. Still just one more single-installation
+# measurement, though, same as the original ~1.6s figure was - not a
+# guarantee this is exactly right for every installation either.
+EXTERNAL_MOVE_START_LATENCY_SECONDS = 0.5
 
 # Device verification
 VERIFY_TIMEOUT = 5  # seconds to wait for verification response

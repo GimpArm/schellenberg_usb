@@ -3723,7 +3723,9 @@ async def test_handle_event_started_moving_backdates_start_time_when_genuinely_i
     event()'s own docstring on genuinely_idle) - must have its own
     _move_start_time backdated by EXTERNAL_MOVE_START_LATENCY_SECONDS, not
     left at the plain "now" an HA-issued command's own confirming echo
-    keeps.
+    keeps, and self._move_start_backdated set alongside it so
+    _update_position() knows to ramp that backdating in - see its own
+    regression test further down this file.
     """
     clock = _FakeClock(1_000.0)
     monkeypatch.setattr(time, "monotonic", clock)
@@ -3735,6 +3737,7 @@ async def test_handle_event_started_moving_backdates_start_time_when_genuinely_i
     cover._handle_event(EVENT_STARTED_MOVING_UP)
 
     assert cover._move_start_time == clock() - EXTERNAL_MOVE_START_LATENCY_SECONDS
+    assert cover._move_start_backdated is True
 
 
 async def test_handle_event_started_moving_backdates_start_time_in_either_direction(
@@ -3754,6 +3757,7 @@ async def test_handle_event_started_moving_backdates_start_time_in_either_direct
     cover._handle_event(EVENT_STARTED_MOVING_DOWN)
 
     assert cover._move_start_time == clock() - EXTERNAL_MOVE_START_LATENCY_SECONDS
+    assert cover._move_start_backdated is True
 
 
 async def test_handle_event_started_moving_does_not_backdate_an_in_flight_command(
@@ -3762,6 +3766,8 @@ async def test_handle_event_started_moving_does_not_backdate_an_in_flight_comman
     """The offset above must never apply to a Home Assistant-issued move:
     genuinely_idle is False as soon as a command of ours is in flight (see
     that flag's own comment) - exactly the case this guards against.
+    self._move_start_backdated must stay False here too, so
+    _update_position() never ramps a backdating that was never applied.
     """
     clock = _FakeClock(1_000.0)
     monkeypatch.setattr(time, "monotonic", clock)
@@ -3774,6 +3780,64 @@ async def test_handle_event_started_moving_does_not_backdate_an_in_flight_comman
     cover._handle_event(EVENT_STARTED_MOVING_UP)
 
     assert cover._move_start_time == clock()
+    assert cover._move_start_backdated is False
+
+
+async def test_update_position_ramps_backdated_latency_instead_of_crediting_it_at_once(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for a real-world report: crediting EXTERNAL_MOVE_START_
+    LATENCY_SECONDS in full the instant a genuinely externally-triggered
+    move is detected (see that constant's own comment in const.py) made
+    _update_position() report a position that had already jumped away
+    from this move's true starting position before any real time had
+    actually passed - confirmed directly: a remote press to close a fully
+    open cover never showed 100% again - and, worse, left a cover stopped
+    again moments later on a position inflated by roughly that same fixed
+    amount. self._move_start_backdated (set by the STARTED_MOVING branch
+    above, alongside the backdating itself - see the three tests above)
+    now has _update_position() ramp that backdating in over the real
+    EXTERNAL_MOVE_START_LATENCY_SECONDS seconds it claims to cover,
+    instead of applying it in full on this move's very first tick.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 100
+
+    cover._handle_event(EVENT_STARTED_MOVING_DOWN)
+    assert cover._move_start_time == 1_000.0 - EXTERNAL_MOVE_START_LATENCY_SECONDS
+    assert cover._move_start_backdated is True
+
+    # No real time has passed yet - unlike the unramped calculation, which
+    # would already report a 2.5% drop here (EXTERNAL_MOVE_START_LATENCY_
+    # SECONDS's own 0.5s, as a fraction of this 20s travel time), this
+    # move's reported position must still be exactly where it started.
+    cover._update_position()
+    assert cover._attr_current_cover_position == 100
+
+    # Exactly EXTERNAL_MOVE_START_LATENCY_SECONDS of real time later, the
+    # ramp has fully caught up: this must match what the plain, unramped
+    # elapsed-time calculation always gave at this same real clock value,
+    # with no discontinuity either side of this boundary.
+    clock.advance(EXTERNAL_MOVE_START_LATENCY_SECONDS)
+    cover._update_position()
+    assert cover._attr_current_cover_position == 95
+
+    # Well past the ramp, a long move converges on exactly the same final
+    # position the unramped calculation always gave - EXTERNAL_MOVE_START_
+    # LATENCY_SECONDS's own original purpose (correct 100%/0% at a far
+    # endstop despite the decode delay) stays fixed by this. 44, not the
+    # clean-arithmetic 45: (11.0/20.0)*100 is not exactly 55.0 in IEEE-754
+    # (lands a few ULPs past it), so 100 minus that lands a few ULPs short
+    # of 45, and int() truncates it down to 44 - the same unramped
+    # calculation the comment above describes, floating-point noise
+    # included.
+    clock.advance(10.0)
+    cover._update_position()
+    assert cover._attr_current_cover_position == 44
 
 
 async def test_handle_event_stopped_freezes_the_estimated_position(
@@ -4491,7 +4555,12 @@ async def test_handle_secondary_activity_full_remote_press_never_shows_unknown(
     clock.advance(10.0)  # halfway through the 20s close travel time
     cover._handle_secondary_activity(EVENT_STOPPED)
 
-    assert cover._attr_current_cover_position == 41
+    # 47, not 48: true elapsed time since the backdated start is 10.0 +
+    # EXTERNAL_MOVE_START_LATENCY_SECONDS = 10.5s of this 20s close, i.e.
+    # exactly 52.5% travelled, landing on 47.5 before _update_position()'s
+    # plain int() truncation (not round-half-up or round-half-to-even)
+    # brings it down to 47.
+    assert cover._attr_current_cover_position == 47
     assert cover._attr_current_cover_position is not None
     assert cover._attr_is_closing is False
     assert cover._attr_is_opening is False
@@ -4554,7 +4623,11 @@ async def test_handle_secondary_activity_repeated_moving_up_does_not_rebase_the_
     clock.advance(7.0 - 7 * 0.12)
     cover._handle_secondary_activity(EVENT_STOPPED)
 
-    assert cover._attr_current_cover_position == 93
+    # 87: the once-backdated baseline's own elapsed time is the full real
+    # 7.0s above plus EXTERNAL_MOVE_START_LATENCY_SECONDS, i.e. 7.5s of
+    # this 20s open travel - 37.5%, added to the move's own starting 50 -
+    # truncated down from 87.5 by int(), not rounded up to 88.
+    assert cover._attr_current_cover_position == 87
 
 
 async def test_handle_secondary_activity_confirms_same_direction_guess_unrebased(

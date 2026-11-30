@@ -84,7 +84,7 @@
         },
         "test_motor": {
           "title": "Motorbefehl testen",
-          "description": "{remote_notice} Wählen Sie eine Rollladenfahrtrichtung und drücken Sie dann Test: Der Rollladen bewegt sich kurz in diese Rollladenfahrtrichtung und stoppt danach automatisch wieder. Angesprochen wird das Gerät {device_id}/{device_enum}. Beobachten Sie dabei den Rollladen {retry_notice}. Drücken Sie anschließend die Programmiertaste erneut, um die Kopplung abzuschließen.",
+          "description": "{remote_notice} Wählen Sie eine Rollladenfahrtrichtung und drücken Sie dann Test: Der Rollladen bewegt sich kurz in diese Rollladenfahrtrichtung und stoppt danach automatisch wieder. Angesprochen wird das Gerät {device_id}/{device_enum}. Beobachten Sie dabei den Rollladen.{retry_notice} Drücken Sie anschließend die Programmiertaste erneut, um die Kopplung abzuschließen.",
           "data": {
             "test_direction": "Welche Rollladenfahrtrichtung soll getestet werden?"
           },
