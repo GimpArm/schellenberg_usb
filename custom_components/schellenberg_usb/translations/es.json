@@ -84,7 +84,7 @@
         },
         "test_motor": {
           "title": "Probar comando del motor",
-          "description": "Elija una dirección de movimiento de la persiana y pulse Probar: la persiana se moverá brevemente en esa dirección y se detendrá automáticamente. Esto afecta al dispositivo {device_id}/{device_enum}. Observe la persiana durante el proceso {retry_notice}.",
+          "description": "{remote_notice} Elija una dirección de movimiento de la persiana y pulse Probar: la persiana se moverá brevemente en esa dirección y se detendrá automáticamente. Esto afecta al dispositivo {device_id}/{device_enum}. Observe la persiana durante el proceso.{retry_notice} A continuación, pulse de nuevo el botón de programación para completar el emparejamiento.",
           "data": {
             "test_direction": "¿Qué dirección de movimiento de la persiana se debe probar?"
           },

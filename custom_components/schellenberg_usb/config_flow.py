@@ -67,6 +67,9 @@ from .runtime_translation_text import (
 )
 from .runtime_translation_text import translate_block_reason as _translate_block_reason
 from .runtime_translation_text import translate_phrase as _translate_phrase
+from .runtime_translation_text import (
+    translate_position_detail as _translate_position_detail,
+)
 from .runtime_translation_text import yes_no as _yes_no
 
 _LOGGER = logging.getLogger(__name__)
@@ -550,6 +553,12 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         return {
             "device_id": self._pending_device_id or "",
             "device_enum": self._pending_device_enum or "",
+            "remote_notice": _runtime_translation_text(
+                self.hass,
+                "test_motor_remote_notice_existing"
+                if self._pairing_workflow == "existing"
+                else "test_motor_remote_notice_pairing",
+            ),
             "retry_notice": (
                 " " + _runtime_translation_text(self.hass, "test_motor_retry_notice")
                 if self._test_motor_retry_attempted
@@ -597,6 +606,25 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         doesn't look like an unexplained repeat of the same step. There is
         no retry limit: the person keeps choosing a direction for as long
         as they keep confirming.
+
+        The "remote_notice" placeholder is this form's third dynamic bit
+        of text, and varies by self._pairing_workflow rather than by
+        retry state. A fresh pairing reaches this step via
+        async_step_user(), async_step_name_device(), and
+        calibration_method_choice()'s own "test_motor" menu option (all
+        above), which already selected the already-paired remote's own
+        channel for this motor one step earlier, during the pairing
+        attempt itself - so only the programming button needs pressing
+        again here before this step's own test command can reach the
+        motor. async_step_test_existing() reaches this same step
+        instead for an *already*-paired blind's own "Test command"
+        re-test, long after its original pairing - the remote may have
+        addressed other blinds in the meantime, so its own channel needs
+        reselecting here too, not just the programming button pressed
+        again. _test_motor_placeholders() picks the matching translated
+        text for either case; the alternative pairing path - a pairing
+        button pressed directly on the device itself - needs neither
+        sentence and is unaffected by which one shows.
         """
         if not self._pending_device_id or not self._pending_device_enum:
             return self.async_abort(reason="device_not_found")
@@ -1819,7 +1847,7 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
             ):
                 # Discovery found a *different* device than the one
                 # already confirmed for this blind - for example, this
-                # blind's own electronic Gurtwickler already has a
+                # blind's own electric strap winder already has a
                 # working status identity from an earlier calibration,
                 # and this detour was run with the original remote
                 # instead, which this same stick also hears. Mirrors the
@@ -1925,7 +1953,7 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
             # press-order guess - so it must not simply be discarded just
             # because this detour recognizes a *different* device as the
             # one actually pressed. That difference is expected, not an
-            # error: an electronic Gurtwickler's motor echoes its own
+            # error: an electric strap winder's motor echoes its own
             # commanded moves under one identity while the original
             # remote driving the same physical blind is heard under a
             # different one entirely - both real, neither one wrong.
@@ -2257,7 +2285,7 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
                 ),
                 _t(
                     "diag_details",
-                    value=_translate_phrase(hass, last_position["source"]),
+                    value=_translate_position_detail(hass, last_position["source"]),
                 ),
                 _t(
                     "diag_direction",

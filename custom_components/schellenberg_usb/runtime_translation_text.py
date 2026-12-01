@@ -28,6 +28,14 @@ Two complementary lookups are provided:
   values are deliberately left as plain English literals at the point they
   are produced - they are also used for internal comparisons/log messages -
   and are only translated here, at the moment they reach the UI.
+- translate_position_detail(hass, detail): translate_phrase()'s own
+  whole-string lookup can never match a position_update_source value that
+  has a device_id/enum/raw command byte spliced into it (e.g. "primary
+  status 03DACC/0E command 00") - no fixed dictionary key could hold every
+  possible combination. This recognizes the two shapes cover.py builds
+  that way and re-composes them from already-translated fixed words around
+  the untouched device_id/enum/command, falling back to translate_phrase()
+  unchanged for every other value.
 
 Every translation below aims to read naturally in the target language
 rather than mirroring the English wording word for word.
@@ -35,6 +43,7 @@ rather than mirroring the English wording word for word.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -97,10 +106,25 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "The last attempt didn't confirm the shutter moved - choose a "
             "direction to try again."
         ),
+        "test_motor_remote_notice_pairing": (
+            "If you connected this shutter via an already-paired remote "
+            "control during the pairing process you just completed in "
+            "the Schellenberg USB integration, press the programming "
+            "button on that remote control now; only then can the test "
+            "command reach the motor."
+        ),
+        "test_motor_remote_notice_existing": (
+            "If you connected this shutter via an already-paired remote "
+            "control during the pairing process you completed earlier "
+            "in the Schellenberg USB integration, first select the "
+            "channel for this motor on that remote control and press "
+            "the programming button; only then can the test command "
+            "reach the motor."
+        ),
         "recalibration_notice": (
-            "\n\nNote: If a remote control is already indirectly linked to "
-            "this shutter in Home Assistant's Schellenberg USB integration, "
-            "it will only stay linked if you actually use it during this "
+            "\n\nNote: If a remote control is already linked to this "
+            "shutter in Home Assistant's Schellenberg USB integration, it "
+            "will only stay linked if you actually use it during this "
             "upcoming calibration."
         ),
         "notice_raw_sent": (
@@ -260,12 +284,26 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "bestätigt - wählen Sie eine Richtung, um es erneut zu "
             "versuchen."
         ),
+        "test_motor_remote_notice_pairing": (
+            "Wenn Sie den Rollladen über eine bereits gekoppelte "
+            "Fernbedienung im letzten Kopplungsvorgang verbunden haben "
+            "in der Schellenberg-USB Integration, dann drücken Sie die "
+            "Programmiertaste bei Ihrer Fernbedienung; erst dann kann "
+            "der Testbefehl den Motor erreichen."
+        ),
+        "test_motor_remote_notice_existing": (
+            "Wenn Sie den Rollladen über eine bereits gekoppelte "
+            "Fernbedienung im letzten Kopplungsvorgang verbunden haben "
+            "in der Schellenberg-USB Integration, wählen Sie zuerst an "
+            "dieser Fernbedienung den Kanal des Motors aus, den Sie "
+            "koppeln möchten, und drücken Sie die Programmiertaste; "
+            "erst dann kann der Testbefehl den Motor erreichen."
+        ),
         "recalibration_notice": (
-            "\n\nAchtung: Hatten Sie für diesen Rollladen bereits indirekt "
-            "eine Fernbedienung verbunden in der Schellenberg-USB "
-            "Integration in Home Assistant, bleibt diese nur erhalten, "
-            "wenn Sie sie bei dieser bevorstehenden Kalibrierung "
-            "tatsächlich benutzen."
+            "\n\nAchtung: Hatten Sie für diesen Rollladen bereits eine "
+            "Fernbedienung verbunden in der Schellenberg-USB Integration "
+            "in Home Assistant, bleibt diese nur erhalten, wenn Sie sie "
+            "bei dieser bevorstehenden Kalibrierung tatsächlich benutzen."
         ),
         "notice_raw_sent": (
             "Rohdaten-Befehl {payload} wurde gesendet. Die Rückmeldungen des "
@@ -431,11 +469,26 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "El intento anterior no confirmó movimiento de la persiana - "
             "elija una dirección para intentarlo de nuevo."
         ),
+        "test_motor_remote_notice_pairing": (
+            "Si conectó esta persiana mediante un mando a distancia ya "
+            "emparejado durante el proceso de emparejamiento que acaba "
+            "de completar en la integración Schellenberg USB, pulse "
+            "ahora el botón de programación de ese mando; solo entonces "
+            "podrá llegar el comando de prueba al motor."
+        ),
+        "test_motor_remote_notice_existing": (
+            "Si conectó esta persiana mediante un mando a distancia ya "
+            "emparejado durante el proceso de emparejamiento que "
+            "completó anteriormente en la integración Schellenberg USB, "
+            "seleccione primero en ese mando el canal de este motor y "
+            "pulse el botón de programación; solo entonces podrá llegar "
+            "el comando de prueba al motor."
+        ),
         "recalibration_notice": (
-            "\n\nAtención: si ya hay un mando a distancia vinculado "
-            "indirectamente a esta persiana en la integración Schellenberg "
-            "USB de Home Assistant, solo seguirá vinculado si realmente lo "
-            "utiliza durante esta próxima calibración."
+            "\n\nAtención: si ya hay un mando a distancia vinculado a esta "
+            "persiana en la integración Schellenberg USB de Home "
+            "Assistant, solo seguirá vinculado si realmente lo utiliza "
+            "durante esta próxima calibración."
         ),
         "notice_raw_sent": (
             "Se envió la carga en bruto {payload}. Las confirmaciones del "
@@ -601,11 +654,28 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "La tentative précédente n'a pas confirmé de mouvement du "
             "volet - choisissez une direction pour réessayer."
         ),
+        "test_motor_remote_notice_pairing": (
+            "Si vous avez connecté ce volet via une télécommande déjà "
+            "appairée pendant le processus d'appairage que vous venez "
+            "de terminer dans l'intégration Schellenberg USB, appuyez "
+            "maintenant sur le bouton de programmation de cette "
+            "télécommande ; ce n'est qu'alors que la commande de test "
+            "peut atteindre le moteur."
+        ),
+        "test_motor_remote_notice_existing": (
+            "Si vous avez connecté ce volet via une télécommande déjà "
+            "appairée pendant le processus d'appairage que vous avez "
+            "terminé précédemment dans l'intégration Schellenberg USB, "
+            "sélectionnez d'abord sur cette télécommande le canal de ce "
+            "moteur et appuyez sur le bouton de programmation ; ce "
+            "n'est qu'alors que la commande de test peut atteindre le "
+            "moteur."
+        ),
         "recalibration_notice": (
-            "\n\nAttention : si une télécommande est déjà liée indirectement "
-            "à ce volet dans l'intégration Schellenberg USB de Home "
-            "Assistant, elle ne restera liée que si vous l'utilisez "
-            "réellement pendant ce calibrage à venir."
+            "\n\nAttention : si une télécommande est déjà liée à ce volet "
+            "dans l'intégration Schellenberg USB de Home Assistant, elle "
+            "ne restera liée que si vous l'utilisez réellement pendant ce "
+            "calibrage à venir."
         ),
         "notice_raw_sent": (
             "La charge utile brute {payload} a été envoyée. Les accusés de "
@@ -754,6 +824,13 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "manual sync": "manueller Abgleich",
         "calibration": "Kalibrierung",
         "primary status": "Primärstatus",
+        "secondary identity activity": "Aktivität der sekundären Identität",
+        "secondary identity activity (direction toggled, unconfirmed)": (
+            "Aktivität der sekundären Identität (Richtung umgeschaltet, unbestätigt)"
+        ),
+        "unconfirmed - direction toggled": "unbestätigt - Richtung umgeschaltet",
+        "command": "Befehl",
+        "reliably decoded": "zuverlässig dekodiert",
         "HA command": "Home-Assistant-Befehl",
         "Home Assistant open command": "Home-Assistant-Befehl „Öffnen“",
         "Home Assistant close command": "Home-Assistant-Befehl „Schließen“",
@@ -829,6 +906,13 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "manual sync": "sincronización manual",
         "calibration": "calibración",
         "primary status": "estado primario",
+        "secondary identity activity": "actividad de la identidad secundaria",
+        "secondary identity activity (direction toggled, unconfirmed)": (
+            "actividad de la identidad secundaria (dirección invertida, no confirmada)"
+        ),
+        "unconfirmed - direction toggled": "no confirmada - dirección invertida",
+        "command": "comando",
+        "reliably decoded": "decodificada de forma fiable",
         "HA command": "comando de Home Assistant",
         "Home Assistant open command": "Comando de apertura de Home Assistant",
         "Home Assistant close command": "Comando de cierre de Home Assistant",
@@ -903,6 +987,13 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "manual sync": "synchronisation manuelle",
         "calibration": "calibrage",
         "primary status": "état principal",
+        "secondary identity activity": "activité de l'identité secondaire",
+        "secondary identity activity (direction toggled, unconfirmed)": (
+            "activité de l'identité secondaire (direction inversée, non confirmée)"
+        ),
+        "unconfirmed - direction toggled": "non confirmée - direction inversée",
+        "command": "commande",
+        "reliably decoded": "décodée de manière fiable",
         "HA command": "commande Home Assistant",
         "Home Assistant open command": "Commande d'ouverture Home Assistant",
         "Home Assistant close command": "Commande de fermeture Home Assistant",
@@ -970,6 +1061,54 @@ def translate_phrase(hass: HomeAssistant | None, phrase: str) -> str:
     if language == "en":
         return phrase
     return _PHRASE_TRANSLATIONS.get(language, {}).get(phrase, phrase)
+
+
+_PRIMARY_STATUS_DETAIL_PATTERN = re.compile(
+    r"^primary status (?P<device_id>\S+)/(?P<enum>\S+) command (?P<command>\S+)$"
+)
+_SECONDARY_RELIABLY_DECODED_DETAIL_PATTERN = re.compile(
+    r"^secondary identity activity \(reliably decoded\) command (?P<command>\S+)$"
+)
+
+
+def translate_position_detail(hass: HomeAssistant | None, detail: str) -> str:
+    """Translate the "Details:" line of a position update, word by word.
+
+    cover.py's _handle_event() and _handle_secondary_activity() build
+    position_update_source (shown here via config_flow.py's "diag_details"
+    row) by splicing a device_id/enum and/or the raw command byte into an
+    otherwise-fixed English sentence - e.g. "primary status 03DACC/0E
+    command 00". translate_phrase()'s own whole-string dictionary lookup
+    can never match a value like that (no fixed key could hold every
+    possible device_id/enum/command combination), so it silently fell
+    through to the original English text, even in German/Spanish/French,
+    while every other diagnostics row right next to it translated
+    correctly.
+
+    Recognizes exactly the two shapes those two methods build and
+    re-composes them from already-translated fixed words, leaving the
+    device_id/enum/raw command byte itself untouched - consistent with
+    this same diagnostics text's own "Befehl"/"comando"/"commande" rows,
+    which likewise label the raw byte rather than translate it. Any other
+    value (every other, already-static position_update_source, e.g.
+    "Developer Tools manual position sync") falls back to
+    translate_phrase() unchanged, exactly as before this function existed.
+    """
+    match = _PRIMARY_STATUS_DETAIL_PATTERN.match(detail)
+    if match is not None:
+        return (
+            f"{translate_phrase(hass, 'primary status')} "
+            f"{match['device_id']}/{match['enum']} "
+            f"{translate_phrase(hass, 'command')} {match['command']}"
+        )
+    match = _SECONDARY_RELIABLY_DECODED_DETAIL_PATTERN.match(detail)
+    if match is not None:
+        return (
+            f"{translate_phrase(hass, 'secondary identity activity')} "
+            f"({translate_phrase(hass, 'reliably decoded')}) "
+            f"{translate_phrase(hass, 'command')} {match['command']}"
+        )
+    return translate_phrase(hass, detail)
 
 
 def yes_no(hass: HomeAssistant | None, value: bool) -> str:

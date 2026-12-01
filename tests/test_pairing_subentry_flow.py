@@ -634,8 +634,8 @@ async def test_confirm_status_discovery_updates_existing_keeps_primary_on_confli
     This is the _status_discovery_updates_existing=True branch's own
     counterpart to test_confirm_status_discovery_keeps_calibration_
     primary_on_conflict below, for the sibling, Developer-Tools/
-    reconfigure path. Without this protection, an electronic
-    Gurtwickler's already-working status identity could vanish (and the
+    reconfigure path. Without this protection, an electric
+    strap winder's already-working status identity could vanish (and the
     device would produce no reaction in Home Assistant afterward) the
     moment Developer Tools' "Discover status" was run with the original
     remote instead.
@@ -745,7 +745,7 @@ async def test_confirm_status_discovery_keeps_calibration_primary_on_conflict(
     secondary list could be overwritten in one go whenever discovery
     found *anything*, so the calibration-confirmed identity would not
     even survive as a secondary. This can genuinely happen with hardware
-    like an electronic Gurtwickler, whose motor echoes its own commanded
+    like an electric strap winder, whose motor echoes its own commanded
     moves under one identity while the original remote driving the same
     physical blind is heard under a different one entirely - both real,
     neither one wrong.
