@@ -1,6 +1,6 @@
 [project]
 name = "schellenberg_usb"
-version = "v1.6.0"
+version = "v1.7.0"
 readme = "README.md"
 # Floor for the dev/CI toolchain below (uv, mypy, pytest-homeassistant-
 # custom-component) - unrelated to the *integration's* own minimum
@@ -59,7 +59,7 @@ lint = [
     "mypy~=2.4.0",
     "pre-commit~=4.7.0",
     "ruff~=0.17.6",
-    "types-PyYAML~=6.0.12.20261113",
+    "types-PyYAML~=6.0.12.20261122",
 ]
 
 

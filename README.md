@@ -250,11 +250,21 @@ In practice:
   remote-control signals** once per remote. A frame stream that doesn't
   match the primary identity is kept as a secondary identity (visible in
   [Diagnostics](#diagnostics)) instead of being mixed into position tracking.
-- Pressing a remote or wall switch that *is* saved as a secondary identity still
-  does not feed position tracking and causes no effect on the dashboard by
-  itself. The opening/closing indicator and the tracked position both update
-  once the primary identity's own echo of the same move arrives, which happens
-  quickly.
+- Pressing a remote or wall switch that *is* saved as a secondary identity
+  updates the tracked direction and position immediately, using the same
+  real, elapsed-time tracking a Home-Assistant-issued move uses. When the
+  frame's own command value can be decoded, it's trusted outright, the same
+  as the primary identity's own echo. When it can't - still the case for some
+  remotes - this falls back to an unconfirmed guess instead: toggling away
+  from whichever direction was last actually confirmed, since the frame
+  itself gives no more to go on. The primary identity's own echo of the same
+  move, expected shortly after, takes over with the real confirmed direction
+  and no visible interruption. If that echo never arrives (e.g. a lost RF
+  frame) and the command never decoded either, the guess safely falls back
+  to "unknown" once the move ends rather than risk reporting a wrong
+  position as confirmed. Immediately after a Home Assistant restart, before
+  anything has actually been confirmed yet, an undecoded secondary identity
+  frame is ignored outright, since there is nothing yet to toggle from.
 
 ## Manual position sync
 
@@ -291,9 +301,14 @@ including:
 - Calibration history and end reason
 - Status identity candidates observed during calibration or discovery
 
-The primary identity is the preferred source for position tracking. Secondary
-identities are often harmless companion messages from the same motor or remote.
-Unknown commands on a secondary identity are normal and are ignored for position.
+The primary identity is the preferred, authoritative source for position
+tracking - its own echo of a move always takes over from a secondary
+identity's own guess, with no visible interruption (see
+[Multiple remotes](#multiple-remotes) above for the full behavior). A
+secondary identity's own command value is still only matched for
+diagnostics display, never trusted to mean anything - but its frame
+arriving at all is no longer ignored for position either: it now starts
+an unconfirmed, direction-toggled guess.
 
 Use **Copy diagnostics** when preparing an issue report. Diagnostics may contain
 device identifiers, so review the output before posting it publicly.
@@ -637,6 +652,7 @@ template:
       - name: "Living Room Blind"
         device_class: shutter
         unique_id: living_room_blind_percent
+        state: "{{ 'opening' if is_state('cover.living_room_blind', 'opening') else 'closing' if is_state('cover.living_room_blind', 'closing') else none }}"
         position: "{{ states('input_number.helper_living_room_blind') | int(0) }}"
         set_cover_position:
           action: script.internal_blind_position_logic
@@ -682,6 +698,7 @@ points at script B and reuses the **same** helper and the **same** real
       - name: "Living Room Blind Alexa"
         device_class: shutter
         unique_id: living_room_blind_percent_alexa
+        state: "{{ 'opening' if is_state('cover.living_room_blind', 'opening') else 'closing' if is_state('cover.living_room_blind', 'closing') else none }}"
         position: "{{ states('input_number.helper_living_room_blind') | int(0) }}"
         set_cover_position:
           action: script.alexa_blind_position_logic
@@ -758,6 +775,18 @@ Alexa, so each blind doesn't show up twice in the Alexa app.
   gives up on its own after 30 seconds, the same way any other failed
   open/close command does (the command is reported as failed, and
   diagnostics show the stick reported busy repeatedly and needs a reset).
+- The `state:` template above only ever contributes the transient
+  `"opening"`/`"closing"` states: with both `state:` and `position:`
+  configured, Home Assistant always derives `open`/`closed` from the
+  position regardless of what `state:` evaluates to, so returning `none`
+  the rest of the time changes nothing about that. It exists because,
+  without any `state:` template at all, this template cover has no
+  transient `opening`/`closing` state of its own, and Home Assistant's own
+  `last_changed` timestamp (Developer Tools → States) can then go a whole
+  move without updating whenever that move doesn't also flip the
+  position-derived `open`/`closed` state - stopping partway rather than
+  reaching the opposite end stop, say - even though `position:` itself
+  keeps updating throughout.
 
 ## Optional: synchronizing multiple blinds from one switch (example automation)
 
@@ -955,8 +984,11 @@ more tightly than letting several queue up back to back would.
 - The command/transmit identity can differ from the receive/status identity.
 - A primary status identity is selected from streams containing recognized command
   values: `00` Stop, `01` Open/Up, and `02` Close/Down.
-- Secondary identities may emit other command families. Unknown secondary commands
-  are matched for diagnostics but do not change position.
+- Secondary identities may emit other command families; their own command value
+  is still only matched for diagnostics display, never trusted to mean
+  anything - even so, a secondary identity's frame arriving at all now does
+  change the tracked position, as an unconfirmed, direction-toggled guess
+  rather than a decoded command (see [Multiple remotes](#multiple-remotes)).
 - `t1` indicates that the USB stick transmitter started and `t0` indicates that it
   finished. Neither response confirms reception or movement at the motor.
 - Movement transmissions use the 11-character format

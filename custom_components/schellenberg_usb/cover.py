@@ -47,6 +47,7 @@ from .const import (
     EVENT_STARTED_MOVING_DOWN,
     EVENT_STARTED_MOVING_UP,
     EVENT_STOPPED,
+    EXTERNAL_MOVE_START_LATENCY_SECONDS,
     MAX_STOP_LEAD_PERCENT,
     NEAR_END_STOP_SNAP_TOLERANCE_PERCENT,
     POSITION_UPDATE_LOOP_TIMEOUT_SECONDS,
@@ -449,11 +450,18 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._is_newly_registered_entity = is_newly_registered_entity
         self._move_start_time: float | None = None
         self._move_start_position: int | None = None
+        # Whether self._move_start_time above was backdated by
+        # EXTERNAL_MOVE_START_LATENCY_SECONDS for the move currently
+        # tracked (or being tracked) under it - read by _update_position()
+        # to ramp that backdating in rather than apply it in full from
+        # this move's very first tick. See that constant's own comment in
+        # const.py, and _update_position()'s own docstring, for why.
+        self._move_start_backdated = False
         self._position_update_task: asyncio.Task[None] | None = None
         self._target_position: int | None = None
         # True for the whole async_open_cover()/async_close_cover() body,
         # including any suspension inside _async_cancel_position_tracking()
-        # or control_blind_with_retry(). _handle_event() checks this
+        # or control_blind_with_retry(). _apply_decoded_event() checks this
         # alongside _has_live_position_tracking() because tracking itself
         # only starts once control_blind_with_retry() actually succeeds, so
         # a set_cover_position() leg's own live target can otherwise look
@@ -463,6 +471,30 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._position_source_kind = "startup default"
         self._position_confirmed_since_restart = False
         self._full_travel_resync_direction: str | None = None
+        # This blind's last REALLY confirmed direction ("opening"/
+        # "closing"), set only by _apply_decoded_event()'s STARTED_MOVING
+        # branch (a reliably decoded echo, from either the primary
+        # identity or, once _resolve_status_command() in api.py decodes
+        # it, a secondary one) and async_open_cover()/async_close_cover()
+        # (a Home Assistant command) - never by _handle_secondary_
+        # activity()'s own fallback toggle guess, so a guess can never
+        # become the basis for a later guess. Deliberately in-memory
+        # only, never persisted to this subentry's own config: None again
+        # after every Home Assistant restart, on purpose - see
+        # _handle_secondary_activity()'s own comment for why a fresh run
+        # must start with nothing to toggle from rather than trust a
+        # direction nothing has re-confirmed since.
+        self._last_confirmed_direction: str | None = None
+        # True only while the live tracking task's current direction is
+        # _handle_secondary_activity()'s own unconfirmed toggle guess, not
+        # yet taken over by a real echo. Read by _async_position_update_
+        # loop()'s own full-travel-reached branch and _apply_decoded_
+        # event()'s own EVENT_STOPPED branch, both of which must never
+        # treat a guessed direction's own outcome as durable, and by
+        # _has_live_tracking_in_direction(), which must never let a live
+        # guess be mistaken for the real, already-confirmed move its own
+        # redundant-resend check exists for - see each one's own comment.
+        self._position_tracking_is_guessed = False
         # monotonic() timestamp of the first stop attempt for the
         # *current* auto-stop-at-target episode, or None when none is in
         # flight. Reset to None on a CONFIRMED outcome; left untouched (and
@@ -616,8 +648,8 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                 # __init__ rather than asserting a specific but unverified 0%
                 # (closed). Not a regression once the blind actually moves - the
                 # same 0% anchor is still used then, just by async_open_cover()/
-                # async_close_cover()/_handle_event() at the moment a move starts,
-                # when a numeric baseline is actually needed.
+                # async_close_cover()/_apply_decoded_event() at the moment a
+                # move starts, when a numeric baseline is actually needed.
                 _LOGGER.debug(
                     "No previous state for %s (%s); leaving position "
                     "unknown until the next confirmed move",
@@ -662,6 +694,21 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                     f"{SIGNAL_DEVICE_EVENT}_{self._status_device_id}_"
                     f"{self._status_enum}",
                     self._handle_event,
+                )
+            )
+
+        # One subscription per secondary identity (an additional physical
+        # remote/wall-switch paired directly to the same motor, distinct
+        # from whichever identity is trusted as primary) - routed to
+        # _handle_secondary_activity(), not directly to _handle_event(),
+        # so an identity whose command byte still doesn't decode keeps its
+        # fallback toggle-guess behavior - see that method's own docstring.
+        for secondary_device_id, secondary_enum in self._secondary_status_identities:
+            self.async_on_remove(
+                async_dispatcher_connect(
+                    self.hass,
+                    f"{SIGNAL_DEVICE_EVENT}_{secondary_device_id}_{secondary_enum}",
+                    self._handle_secondary_activity,
                 )
             )
 
@@ -713,6 +760,17 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._attr_current_cover_position reported to Home Assistant
         itself. Every code path that changes the reported position calls
         this before returning; see each call site's own comment.
+
+        Only the single most recent call per device survives (api.py's own
+        _last_position_updates simply overwrites its dict entry each time),
+        so previous_position does not uniformly mean "immediately before
+        this exact call" - most call sites do mean that, but
+        _apply_decoded_event()'s own STOPPED branch and async_stop_cover()
+        both deliberately pass the position from where the whole move
+        started instead, since that is the only version of "previous"
+        still useful once every intermediate step along the way has
+        already overwritten the one record a person can actually see. See
+        each call site's own comment for which.
 
         durable=True additionally persists new_position as this blind's own
         CONF_LAST_CONFIRMED_POSITION backup (see that constant's own
@@ -778,6 +836,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._move_start_time = None
         self._move_start_position = None
         self._target_position = None
+        self._position_tracking_is_guessed = False
         self._position_update_source = "Developer Tools manual position sync"
         self._position_source_kind = "manual sync"
         self._position_confirmed_since_restart = True
@@ -915,22 +974,131 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
 
     @callback
     def _handle_event(self, event: str) -> None:
-        """Handle a device activity event (started moving, or stopped)."""
+        """Handle an activity event from the primary status identity."""
         _LOGGER.info(
             "Device %s (%s) received activity event: %s",
             self._device_name,
             self._device_id,
             event,
         )
+        self._apply_decoded_event(
+            event,
+            source_kind="primary status",
+            position_update_source=(
+                f"primary status {self._status_device_id}/{self._status_enum} "
+                f"command {event}"
+            ),
+        )
 
+    def _apply_decoded_event(
+        self, event: str, *, source_kind: str, position_update_source: str
+    ) -> None:
+        """Apply a reliably decoded move/stop event, from any identity source.
+
+        Shared by _handle_event() (the primary status identity's own echo)
+        and _handle_secondary_activity() (a secondary identity's frame,
+        once _resolve_status_command() in api.py has decoded it) -
+        source_kind/position_update_source only change how the result is
+        labeled in diagnostics, never the logic itself. A STARTED_MOVING
+        event repeating for a direction already reliably tracked is treated
+        as a redundant resend rather than reapplied - see
+        _has_live_tracking_in_direction()'s own docstring. One already
+        tracked only as an unconfirmed guess (_handle_secondary_activity()'s
+        own toggle fallback) is, similarly, treated as confirming that
+        guess rather than starting over - see
+        _has_live_guessed_tracking_in_direction()'s own docstring - keeping
+        its original start position/time intact instead of rebasing them
+        to this later confirmation.
+
+        A STARTED_MOVING event confirming a genuinely externally-triggered
+        move (genuinely_idle below) has self._move_start_time backdated by
+        EXTERNAL_MOVE_START_LATENCY_SECONDS (const.py - see its own comment
+        for why): unlike an open/close issued through this integration,
+        which sets that timestamp synchronously at command-send time, an
+        externally triggered move only reaches this branch once its
+        wireless echo has been decoded, systematically later than the
+        blind actually started moving. self._move_start_backdated is set
+        alongside it, read by _update_position()'s own ramp rather than
+        applying that backdating in full from this move's very first tick
+        - see that method's own docstring for why. Applies the same way
+        regardless of direction, since this branch runs the same code path
+        for either one.
+
+        A STOPPED event that confirms a real, tracked move (not the
+        never-actually-confirmed guess discarded to unknown just below)
+        has its own diagnostics record report previous_position as where
+        this move actually started (self._move_start_position), not the
+        live estimate's own last intermediate tick - see that branch's own
+        comment for why. Its direction, likewise, reports
+        "opening"/"closing" - whichever this move was actually doing right
+        up until this STOPPED landed - rather than the generic "stop",
+        falling back to "stop" only when neither was actually set (a stray
+        or redundant STOPPED with no move in progress to report on).
+        """
         if event in (EVENT_STARTED_MOVING_UP, EVENT_STARTED_MOVING_DOWN):
+            physical_up = event == EVENT_STARTED_MOVING_UP
+            logical_opening = physical_up != self._invert_direction
+            # True for a repeat of a move already reliably confirmed and
+            # tracked in this exact direction, not a new one - reported
+            # directly from real-world use. Unlike the primary identity's
+            # own status echo (reported once per move), a remote repeats
+            # its own frame roughly every 0.1-0.15s for as long as its
+            # button stays held, and this is the first branch
+            # _handle_secondary_activity() takes as soon as
+            # _resolve_status_command() (api.py) decodes a secondary
+            # identity's command byte at all - unlike the toggle-guess
+            # fallback below it, which has its own
+            # self._has_live_position_tracking() early return to absorb
+            # exactly this. Before this guard, every repeat re-ran the
+            # rebase further below regardless, re-basing _move_start_time/
+            # _move_start_position to "now" on every single one - and since
+            # repeats like these arrive faster than real elapsed time can
+            # accumulate past whatever int() truncates away in
+            # _update_position(), the live estimate could get stuck near
+            # its starting value for as long as the button stayed held
+            # (observed directly: an 8-frame burst over ~0.9s stuck the
+            # reported position at 84% for roughly 1.2s). Only the baseline
+            # reset and the tracking restart are skipped below - narrower
+            # than async_open_cover()'s/async_close_cover()'s own
+            # is_redundant_resend gate, which also skips re-setting
+            # self._last_confirmed_direction/self._position_tracking_is_
+            # guessed there (harmless to repeat here regardless: this check
+            # already requires both to already hold the same values it
+            # would set them to again - see _has_live_tracking_in_
+            # direction()'s own docstring). Labeling and the diagnostics
+            # record still update unconditionally here, the same as those
+            # two methods also still do for their own redundant resends - a
+            # repeat is never trusted any less than a genuinely new
+            # confirmation. (A second, narrower exception for the same two
+            # skipped lines below - confirming a still-live guess in this
+            # same direction, not overriding it - is covered separately by
+            # is_confirming_live_guess just below.)
+            is_redundant_repeat = self._has_live_tracking_in_direction(
+                opening=logical_opening
+            )
+            # True when this same direction is currently tracked only as an
+            # unconfirmed guess (_handle_secondary_activity()'s own toggle
+            # fallback), and this reliably decoded echo is simply
+            # confirming that guess rather than starting a new move -
+            # found in review: letting the rebase below run anyway in this
+            # case discarded however much distance the blind had actually
+            # (really) travelled under the guess before this confirmation
+            # arrived, the same "previous position" staleness
+            # _apply_decoded_event()'s own STOPPED branch was fixed for,
+            # just reached a different way. See
+            # _has_live_guessed_tracking_in_direction()'s own docstring for
+            # why this must stay a separate check from is_redundant_repeat
+            # above, not merged into it.
+            is_confirming_live_guess = self._has_live_guessed_tracking_in_direction(
+                opening=logical_opening
+            )
             genuinely_idle = (
                 not self._has_live_position_tracking() and not self._command_in_flight
             )
             if genuinely_idle:
                 # Neither a tracking task nor a command of ours is in flight, so
                 # this can only be reporting a move started externally (remote,
-                # wall switch, Gurtwickler winder) rather than confirming one of
+                # wall switch, electric strap winder) rather than confirming one of
                 # ours. Checked alongside self._command_in_flight, not
                 # _has_live_position_tracking() alone, because a set_cover_position()
                 # leg's own tracking does not start synchronously (see
@@ -953,8 +1121,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             # without the guard above, so a narrower inferred type here would
             # wrongly reject that.
             previous_position: int | None = self._attr_current_cover_position
-            physical_up = event == EVENT_STARTED_MOVING_UP
-            logical_opening = physical_up != self._invert_direction
             _LOGGER.info(
                 "Device %s physical_direction=%s logical_direction=%s",
                 self._device_name,
@@ -963,15 +1129,23 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             )
             self._attr_is_opening = logical_opening
             self._attr_is_closing = not logical_opening
-            self._move_start_time = time.monotonic()
-            self._move_start_position = self._attr_current_cover_position
-            self._position_source_kind = "primary status"
+            # A real, decoded echo - whatever _handle_secondary_activity()'s
+            # own toggle guess last set this to (if anything) is superseded
+            # from here on, with zero special-casing needed on its part: see
+            # that method's own docstring for how this takes over seamlessly.
+            self._last_confirmed_direction = "opening" if logical_opening else "closing"
+            self._position_tracking_is_guessed = False
+            if not is_redundant_repeat and not is_confirming_live_guess:
+                self._move_start_time = time.monotonic()
+                self._move_start_backdated = genuinely_idle
+                if genuinely_idle:
+                    # Backdated - see this method's own docstring.
+                    self._move_start_time -= EXTERNAL_MOVE_START_LATENCY_SECONDS
+                self._move_start_position = self._attr_current_cover_position
+            self._position_source_kind = source_kind
             self._position_confirmed_since_restart = True
             self._full_travel_resync_direction = None
-            self._position_update_source = (
-                f"primary status {self._status_device_id}/{self._status_enum} "
-                f"command {event}"
-            )
+            self._position_update_source = position_update_source
             self._record_position_update(
                 source=self._position_update_source,
                 direction="opening" if logical_opening else "closing",
@@ -979,25 +1153,81 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                 new_position=self._attr_current_cover_position,
                 status="confirmed",
             )
-            self._start_position_tracking()
+            if not is_redundant_repeat and not is_confirming_live_guess:
+                self._start_position_tracking()
         elif event == EVENT_STOPPED:
             # First, before any other statement - same reasoning as
             # async_stop_cover()'s own identical first line. Ends this device's
             # own retry loop (if any) the instant a STOPPED echo lands, from
             # whatever source (HA-issued stop, auto-stop, or a physical
-            # remote/Gurtwickler press that never goes through this
+            # remote/electric strap winder press that never goes through this
             # integration's own command path), so a move's best-effort resend
             # cannot restart the motor right after a legitimate stop. A no-op
             # when nothing is in flight for this device_id.
             self._api.cancel_pending_move(self._command_device_id)
-            previous_position = self._attr_current_cover_position
-            self._position_source_kind = "primary status"
+            if self._position_tracking_is_guessed:
+                # This move's direction was never actually confirmed by the
+                # primary identity's own echo (see
+                # _handle_secondary_activity()) - a real STOPPED just
+                # arrived (reliably decoded regardless of source), but
+                # nothing here can tell whether the guessed direction this
+                # session tracked against was even right, so neither the
+                # snap-to-endstop logic nor a durable write below it would
+                # be justified. Falls back to unknown instead, the same as
+                # every other never-confirmed ending in this module (see
+                # the loop's own timeout/backstop branches below).
+                previous_position = self._attr_current_cover_position
+                self._stop_position_tracking()
+                self._attr_current_cover_position = None
+                self._attr_is_closed = None
+                self._attr_is_opening = False
+                self._attr_is_closing = False
+                self._position_confirmed_since_restart = True
+                self._full_travel_resync_direction = None
+                self._move_start_time = None
+                self._move_start_position = None
+                self._target_position = None
+                self._position_tracking_is_guessed = False
+                self._record_position_update(
+                    source=self._position_update_source,
+                    direction="stop",
+                    previous_position=previous_position,
+                    new_position=None,
+                    status="unconfirmed - direction toggled",
+                )
+                self.async_write_ha_state()
+                return
+            # Not simply self._attr_current_cover_position: diagnostics only
+            # ever keeps the single most recent record per device (see
+            # api.get_last_position_update()), and the live loop just below
+            # (_update_position()) already overwrites that record on every
+            # elapsed-time tick that crosses a new whole percent - so by the
+            # time a STOPPED confirmation lands, the one entry a person can
+            # actually see almost always already shows "previous == new",
+            # even after a long, genuine move, because the live estimate had
+            # already ticked its way to (very nearly) the final value before
+            # this STOPPED echo ever arrived. Reported directly against a
+            # real diagnostics screenshot: a move that had actually traveled
+            # from 100% down to 83% still showed "Vorherige Position: 83%,
+            # Neue Position: 83%" here. self._move_start_position - set once,
+            # when this move actually began (the STARTED_MOVING branch above,
+            # _handle_secondary_activity()'s own guessed-move start, or
+            # async_open_cover()'s/async_close_cover()'s own successful write
+            # for a Home-Assistant-issued move), and left untouched by every
+            # intermediate tick since - makes that one visible entry span the
+            # whole move instead. Falls back to
+            # the live position itself (this branch's previous behavior)
+            # when no move was ever tracked in the first place, e.g. a stray
+            # or redundant STOPPED with nothing in progress.
+            previous_position = (
+                self._attr_current_cover_position
+                if self._move_start_position is None
+                else self._move_start_position
+            )
+            self._position_source_kind = source_kind
             self._position_confirmed_since_restart = True
             self._full_travel_resync_direction = None
-            self._position_update_source = (
-                f"primary status {self._status_device_id}/{self._status_enum} "
-                f"command {event}"
-            )
+            self._position_update_source = position_update_source
             self._stop_position_tracking()
             # Always re-estimate from elapsed time rather than snapping to
             # _target_position: by the time a self-requested stop's STOPPED echo
@@ -1014,38 +1244,54 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                 self._attr_current_cover_position = max(
                     0, min(100, self._attr_current_cover_position)
                 )
-                if (
-                    self._target_position is None
-                    and self._move_start_position is not None
-                    and (
-                        (
-                            self._attr_is_closing
-                            and self._attr_current_cover_position
-                            <= NEAR_END_STOP_SNAP_TOLERANCE_PERCENT
-                            and self._move_start_position
-                            >= 100 - NEAR_END_STOP_SNAP_TOLERANCE_PERCENT
-                        )
-                        or (
-                            self._attr_is_opening
-                            and self._attr_current_cover_position
-                            >= 100 - NEAR_END_STOP_SNAP_TOLERANCE_PERCENT
-                            and self._move_start_position
-                            <= NEAR_END_STOP_SNAP_TOLERANCE_PERCENT
-                        )
+                if self._target_position is None and (
+                    (
+                        self._attr_is_closing
+                        and self._attr_current_cover_position
+                        <= NEAR_END_STOP_SNAP_TOLERANCE_PERCENT
+                    )
+                    or (
+                        self._attr_is_opening
+                        and self._attr_current_cover_position
+                        >= 100 - NEAR_END_STOP_SNAP_TOLERANCE_PERCENT
                     )
                 ):
-                    # An untargeted move (remote/wall-switch/Gurtwickler) landing near
-                    # an edge only snaps to it as calibration drift when it also started
-                    # near the opposite edge - a plausible full-range traversal, not a
-                    # deliberately chosen near-edge stop (see
-                    # NEAR_END_STOP_SNAP_TOLERANCE_PERCENT's own comment in const.py).
-                    # A move that did not start near the opposite edge keeps its raw
-                    # elapsed-time estimate instead, like any other mid-travel stop.
+                    # An untargeted move - a remote/wall-switch/electric strap
+                    # winder press, or Home Assistant's own open/close run to
+                    # its natural end rather than a specific percentage -
+                    # landing near an edge snaps to it as calibration drift,
+                    # regardless of where it started. Neither source can mean
+                    # "stop deliberately at this nearby percentage": that only
+                    # exists via an actual target (set_cover_position(), or an
+                    # explicit stop through async_stop_cover() - see its own
+                    # docstring), and both leave self._target_position set or
+                    # handle their own stop directly, so neither ever reaches
+                    # here with it still None. Previously also required having
+                    # *started* near the opposite edge, which left a strap
+                    # winder's own button press short of the true endstop
+                    # unless the move happened to span (almost) the full
+                    # travel range - reported directly from real-world use: a
+                    # press from 68% drove the motor to its physical end stop
+                    # but the dashboard settled at 98%, not 100%.
                     self._attr_current_cover_position = (
                         0 if self._attr_is_closing else 100
                     )
                     position_snapped_to_endstop = True
                 self._attr_is_closed = self._attr_current_cover_position == 0
+            # Captured before the two flags below are cleared: reported
+            # directly against a real diagnostics screenshot showing
+            # "Richtung: Stopp" for an ordinary, single-direction stop - the
+            # generic "stop" label said less than the blind had actually
+            # just done. "stop" itself is kept as a fallback for the one
+            # case where neither flag is set here in the first place: a
+            # stray or redundant STOPPED with no move actually in progress,
+            # where there genuinely is no direction to report.
+            if self._attr_is_opening:
+                executed_direction = "opening"
+            elif self._attr_is_closing:
+                executed_direction = "closing"
+            else:
+                executed_direction = "stop"
             self._attr_is_opening = False
             self._attr_is_closing = False
             # The log field is purely cosmetic (every real field - position
@@ -1066,13 +1312,13 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             )
             self._record_position_update(
                 source=self._position_update_source,
-                direction="stop",
+                direction=executed_direction,
                 previous_position=previous_position,
                 new_position=self._attr_current_cover_position,
                 status="confirmed",
                 # Only durable when the branch above actually snapped to an
                 # exact endstop - the far more common case (a mid-travel
-                # remote/wall-switch/Gurtwickler stop) leaves
+                # remote/wall-switch/electric strap winder stop) leaves
                 # self._attr_current_cover_position as _update_position()'s raw
                 # elapsed-time estimate, which must never become this blind's
                 # CONF_LAST_CONFIRMED_POSITION backup (see that constant's own
@@ -1100,6 +1346,78 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                 "Device %s received unknown event: %s", self._device_name, event
             )
 
+        self.async_write_ha_state()
+
+    @callback
+    def _handle_secondary_activity(self, event: str) -> None:
+        """React to a secondary identity's frame, decoded when possible.
+
+        _resolve_status_command() (api.py) already tries to decode every
+        frame's real command byte, including a secondary identity's; when
+        that succeeds (event is a known move/stop value), this delegates
+        to _apply_decoded_event() - the same confirmed-event handling a
+        primary echo gets, including a held remote button's own repeated
+        frames being recognized as a redundant resend rather than each one
+        reapplied (see that method's own docstring). Only when decoding
+        stays unresolved does this fall back to guessing: toggling
+        self._last_confirmed_direction (never
+        carried over a restart - see that attribute's own comment in
+        __init__) and driving the same elapsed-time tracking loop a
+        confirmed move uses, flagged self._position_tracking_is_guessed
+        until a later primary echo, or a STOPPED, resolves it one way or
+        the other (see _apply_decoded_event()'s STARTED_MOVING and
+        STOPPED branches).
+        """
+        if event in (EVENT_STARTED_MOVING_UP, EVENT_STARTED_MOVING_DOWN, EVENT_STOPPED):
+            self._apply_decoded_event(
+                event,
+                source_kind="secondary identity activity",
+                position_update_source=(
+                    f"secondary identity activity (reliably decoded) command {event}"
+                ),
+            )
+            return
+        if self._has_live_position_tracking() or self._command_in_flight:
+            return
+        if self._last_confirmed_direction is None:
+            return
+        if self._attr_current_cover_position is None:
+            return
+        guessed_opening = self._last_confirmed_direction == "closing"
+        self._attr_is_opening = guessed_opening
+        self._attr_is_closing = not guessed_opening
+        # Untargeted, like any other externally-started move: the loop's
+        # own plain open/close branches decide when this reaches a
+        # natural endstop.
+        self._target_position = None
+        self._move_start_time = time.monotonic()
+        self._move_start_backdated = False
+        self._move_start_position = self._attr_current_cover_position
+        self._position_source_kind = "secondary identity activity"
+        self._position_confirmed_since_restart = True
+        self._full_travel_resync_direction = None
+        self._position_update_source = (
+            "secondary identity activity (direction toggled, unconfirmed)"
+        )
+        self._position_tracking_is_guessed = True
+        _LOGGER.info(
+            "Device %s secondary identity activity: toggled direction to "
+            "%s from last confirmed %s (position %d%%, real tracking "
+            "started - to be corrected by the primary identity's own "
+            "echo, or falling back to unknown if none arrives)",
+            self._device_name,
+            "opening" if guessed_opening else "closing",
+            self._last_confirmed_direction,
+            self._attr_current_cover_position,
+        )
+        self._record_position_update(
+            source=self._position_update_source,
+            direction="opening" if guessed_opening else "closing",
+            previous_position=self._attr_current_cover_position,
+            new_position=self._attr_current_cover_position,
+            status="unconfirmed - direction toggled",
+        )
+        self._start_position_tracking()
         self.async_write_ha_state()
 
     def _has_live_position_tracking(self) -> bool:
@@ -1162,12 +1480,39 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
 
         True only when the cover already reports moving the same way AND
         the background tracking loop is actually still running with a valid
-        baseline. Used by async_open_cover()/async_close_cover() to
-        recognise a redundant re-send of an already-in-progress move (e.g.
+        baseline AND that tracking is not still _handle_secondary_activity()'s
+        own unconfirmed guess. Used by async_open_cover()/async_close_cover()
+        to recognise a redundant re-send of an already-in-progress move (e.g.
         a script's own intentional double-send for RF reliability) and skip
         re-freezing/re-basing the position estimate for it, so the running
         estimate stays continuous across the re-send instead of losing
         whatever distance the blind travelled while re-establishing it.
+        _apply_decoded_event() uses it the same way for a reliably decoded
+        STARTED_MOVING event repeating faster than a genuinely new move
+        could - a remote repeating its own frame for as long as its button
+        stays held, reported directly from real-world use.
+
+        The guessed exclusion matters because this same shape of state
+        (is_opening/is_closing set, task alive, a valid baseline) is exactly
+        what a guess also sets up - without it, a real Home Assistant
+        command arriving in the same direction as an in-flight guess would
+        be misread as "redundant" and skip the block that actually confirms
+        self._last_confirmed_direction and clears self._position_tracking_
+        is_guessed (found in review before this shipped: a same-direction
+        set_cover_position() call could then arm self._target_position on
+        the still-guessed session, reaching the loop's explicit-target
+        branch - which has no guess guard of its own, unlike its two plain
+        open/close-to-endstop siblings - and persist the guess's own
+        unconfirmed outcome as durable). Returning False here instead makes
+        async_open_cover()/async_close_cover() treat that arrival as a
+        genuinely new command: the guess is torn down and a fresh,
+        unguessed tracking session takes over, the same way a reliably
+        decoded echo already takes a guess over in _apply_decoded_event().
+
+        _has_live_guessed_tracking_in_direction() just below is this
+        method's own mirror image, for the opposite case: a reliably
+        decoded echo confirming, rather than overriding, an in-flight
+        guess.
         """
         already_same_direction = (
             self._attr_is_opening if opening else self._attr_is_closing
@@ -1179,6 +1524,53 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             and not task.done()
             and self._move_start_time is not None
             and self._move_start_position is not None
+            and not self._position_tracking_is_guessed
+        )
+
+    def _has_live_guessed_tracking_in_direction(self, *, opening: bool) -> bool:
+        """Return whether an unconfirmed guess is already tracking this direction.
+
+        The mirror image of _has_live_tracking_in_direction() just above -
+        the identical shape of check, but requires
+        self._position_tracking_is_guessed instead of excluding it. Used by
+        _apply_decoded_event()'s own STARTED_MOVING branch to recognise a
+        reliably decoded echo that is simply confirming a move
+        _handle_secondary_activity() already started as a guess, rather
+        than a genuinely new move starting now: in that case
+        self._move_start_time/self._move_start_position must be left
+        exactly as the guess set them - wherever the blind actually was
+        when the guess began - not rebased to this confirmation's own,
+        later moment.
+
+        Found in review: a guess later confirmed partway through its own
+        move was losing however much distance the blind had already
+        (really) travelled before the confirmation arrived, the same
+        "previous position" staleness _apply_decoded_event()'s own STOPPED
+        branch was fixed for - just reached a different way here: a
+        confirmed guess's own eventual stop could still show almost no
+        distance travelled, even though the blind had in fact been moving
+        the whole time.
+
+        Deliberately kept separate from _has_live_tracking_in_direction()
+        above rather than merged into it: that method's own docstring
+        explains why a real Home Assistant command arriving over an
+        in-flight guess must still tear it down and rebase fresh (the
+        command needs its own correct accounting, not an uncertain guess's
+        estimate) - only a reliably decoded echo confirming the same
+        physical move, handled here, gets to keep the guess's own
+        baseline.
+        """
+        already_same_direction = (
+            self._attr_is_opening if opening else self._attr_is_closing
+        )
+        task = self._position_update_task
+        return bool(
+            already_same_direction
+            and task is not None
+            and not task.done()
+            and self._move_start_time is not None
+            and self._move_start_position is not None
+            and self._position_tracking_is_guessed
         )
 
     def _waiting_for_full_travel_resync(self, direction: str) -> bool:
@@ -1201,6 +1593,12 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         Called from _async_position_update_loop()'s two plain-open/close
         branches once they reach 0/100, and from its explicit-target branch
         when a set_cover_position(0)/(100) call reaches that same endstop.
+        The two plain branches only ever reach this call for a direction
+        that was really confirmed - each has its own guard, right before
+        this call site, that intercepts a still-unconfirmed
+        _handle_secondary_activity() guess and falls back to unknown
+        instead (see self._position_tracking_is_guessed's own comment in
+        __init__), so this method itself never has to re-check that.
         self._position_confirmed_since_restart is set unconditionally: a
         real, elapsed-time-tracked full transit is equally trustworthy
         either way. The resync-specific cleanup below (clearing
@@ -1239,6 +1637,21 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         that re-check, a same-direction retarget landing during the await
         would have its brand new target wiped out by whichever stale
         cleanup runs next.
+
+        The plain fallthrough tick at the bottom - nothing reached a
+        target or endstop this time - writes Home Assistant state exactly
+        when self._update_position() reports the position actually
+        changed, not on a fixed tick count regardless: the previous fixed-
+        schedule version (every 5th tick, ~1s) could sit on a stale,
+        already-superseded value for most of a second after a real change,
+        and just as often forced an identical rewrite when elapsed time
+        had not yet accumulated a whole new percent at all - a real cost
+        (an extra state_changed event, and whatever a person's own
+        automation or history graph does with it) for literally nothing
+        new to report. Found in review: tying the write directly to
+        self._update_position()'s own already-computed answer, the same
+        value its own diagnostics record is already gated on, is strictly
+        better on both counts at once, not a tuning tradeoff between them.
         """
         position_task = asyncio.current_task()
         # Captured once, here, rather than re-based on any later retarget
@@ -1247,11 +1660,10 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         # bounded, not the time since whichever target is current right now.
         loop_start_time = time.monotonic()
         try:
-            ha_update_counter = 0
             while True:
                 await asyncio.sleep(0.2)
 
-                self._update_position()
+                position_changed = self._update_position()
 
                 if (
                     time.monotonic() - loop_start_time
@@ -1293,8 +1705,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                     )
                     self.async_write_ha_state()
                     return
-
-                ha_update_counter += 1
 
                 if self._target_position is not None:
                     # An intermediate target (unlike 0/100, see needs_stop_command
@@ -1534,7 +1944,8 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                         self._move_start_position = None
                         self._target_position = None
                         if not resync_was_pending:
-                            # Refreshes the diagnostics/"Entwicklerwerkzeuge" page's own
+                            # Refreshes the diagnostics/"Entwicklerwerkzeuge" (Home
+                            # Assistant's Developer Tools) page's own
                             # last-position-update record
                             # (api.get_last_position_update()), separate from the live
                             # position reported above, for a set_cover_position() call
@@ -1560,6 +1971,35 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                         and self._attr_current_cover_position <= 0
                         and not self._waiting_for_full_travel_resync("closing")
                     ):
+                        if self._position_tracking_is_guessed:
+                            # Reached what elapsed time implies is the far
+                            # end without ever being confirmed by the
+                            # primary identity's own echo (see
+                            # _handle_secondary_activity()) - trusting this
+                            # as a real endstop confirmation would risk
+                            # writing a wrong position durably if the
+                            # guessed direction was itself wrong. Falls
+                            # back to unknown, the same as every other
+                            # never-confirmed ending in this module.
+                            previous_position_at_endstop = (
+                                self._attr_current_cover_position
+                            )
+                            self._attr_current_cover_position = None
+                            self._attr_is_closed = None
+                            self._attr_is_opening = False
+                            self._attr_is_closing = False
+                            self._move_start_time = None
+                            self._move_start_position = None
+                            self._position_tracking_is_guessed = False
+                            self._record_position_update(
+                                source=self._position_update_source,
+                                direction="stop",
+                                previous_position=previous_position_at_endstop,
+                                new_position=None,
+                                status="unconfirmed - direction toggled",
+                            )
+                            self.async_write_ha_state()
+                            return
                         _LOGGER.info(
                             "Device %s reached fully closed position (0%%)",
                             self._device_name,
@@ -1600,6 +2040,30 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                         and self._attr_current_cover_position >= 100
                         and not self._waiting_for_full_travel_resync("opening")
                     ):
+                        if self._position_tracking_is_guessed:
+                            # Mirrors the closing->0 branch's own guard
+                            # above - see its comment for why a guessed,
+                            # never-confirmed direction must not be
+                            # trusted as a real endstop confirmation.
+                            previous_position_at_endstop = (
+                                self._attr_current_cover_position
+                            )
+                            self._attr_current_cover_position = None
+                            self._attr_is_closed = None
+                            self._attr_is_opening = False
+                            self._attr_is_closing = False
+                            self._move_start_time = None
+                            self._move_start_position = None
+                            self._position_tracking_is_guessed = False
+                            self._record_position_update(
+                                source=self._position_update_source,
+                                direction="stop",
+                                previous_position=previous_position_at_endstop,
+                                new_position=None,
+                                status="unconfirmed - direction toggled",
+                            )
+                            self.async_write_ha_state()
+                            return
                         _LOGGER.info(
                             "Device %s reached fully open position (100%%)",
                             self._device_name,
@@ -1635,9 +2099,8 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                         self.async_write_ha_state()
                         return
 
-                if ha_update_counter >= 5:
+                if position_changed:
                     self.async_write_ha_state()
-                    ha_update_counter = 0
         except asyncio.CancelledError:
             _LOGGER.debug(
                 "Position tracking cancelled for device %s", self._device_name
@@ -1647,16 +2110,83 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             if self._position_update_task is position_task:
                 self._position_update_task = None
 
-    def _update_position(self) -> None:
-        """Recompute the estimated current position from elapsed travel time."""
+    def _update_position(self, *, as_of: float | None = None) -> bool:
+        """Recompute the estimated current position from elapsed travel time.
+
+        as_of overrides what "now" means for this one call, as a
+        time.monotonic()-comparable value; every caller but one omits it
+        and gets the real current time as before. async_stop_cover() is
+        the one caller that passes an earlier timestamp deliberately, to
+        keep control_blind_stop()'s own best-effort resend delay - which
+        runs after the stop already took effect - from being counted as
+        travel time; see that method's own docstring for how it derives
+        the value - found in review.
+
+        self._move_start_backdated, when set (_apply_decoded_event()'s own
+        STARTED_MOVING branch - see that branch's own docstring), ramps
+        EXTERNAL_MOVE_START_LATENCY_SECONDS's own backdating in over the
+        real time since this move was actually detected, rather than
+        crediting it in full on this move's very first tick - found in
+        review: uncompensated, that instant, fixed credit showed up as a
+        visible jump away from this move's true starting position, and
+        inflated the position a quick stop lands on soon after. Reaches
+        the same total as today's unramped calculation once that many
+        seconds have really passed, so a long move's own final position
+        (EXTERNAL_MOVE_START_LATENCY_SECONDS's original purpose) is
+        unaffected.
+
+        Returns whether self._attr_current_cover_position actually changed
+        as a result of this call (always False on either early return
+        below, since neither one touches it). Read by
+        _async_position_update_loop()'s own fallthrough tick - see that
+        loop's own comment for why it writes Home Assistant state exactly
+        when this is True rather than on a fixed schedule regardless of
+        whether anything is actually new to report. Every other caller
+        (_async_shutdown_position_tracking(), _apply_decoded_event()'s own
+        STOPPED branch, async_stop_cover()) already writes state right
+        after its own call here regardless of this return value - the
+        latter two unconditionally, and _async_shutdown_position_tracking()
+        behind its own, pre-existing self.entity_id is not None guard,
+        unrelated to this return value - so it is harmlessly ignored in
+        all three.
+        """
         if self._move_start_time is None or self._move_start_position is None:
-            return
+            return False
 
         # Never negative: nothing in production pushes self._move_start_time
         # into the future (see STOP_COMMAND_LATENCY_SECONDS's own comment in
-        # const.py for where that compensation lives instead). Stays as a
-        # defensive guard against clock weirdness regardless.
-        elapsed_time = max(0.0, time.monotonic() - self._move_start_time)
+        # const.py), or as_of before it either - async_stop_cover() already
+        # clamps that. Stays as a defensive guard regardless.
+        elapsed_time = max(
+            0.0,
+            (as_of if as_of is not None else time.monotonic()) - self._move_start_time,
+        )
+        if self._move_start_backdated:
+            # Ramps in rather than applying in full from the very first
+            # tick - see this method's own docstring for why, and for the
+            # long-move case where this converges back to elapsed_time
+            # itself, unchanged. Rounded to microseconds afterward: found
+            # in review - self._move_start_time was itself derived by
+            # subtracting this same EXTERNAL_MOVE_START_LATENCY_SECONDS
+            # from a real time.monotonic() reading, and undoing that
+            # subtraction here does not always land back on exactly the
+            # original value in IEEE-754 floating point, landing a few
+            # ULPs short of - or past - a clean boundary instead;
+            # harmless on its own, but int()'s truncation below can turn
+            # that into a whole extra percent of error at any tick where
+            # the true, unrounded value would otherwise land exactly on
+            # an integer boundary - not only the instant of detection or
+            # this ramp's own boundary, the two points this fix was
+            # first written to make exact. Microsecond precision is many
+            # orders of magnitude finer than this kind of floating-point
+            # noise ever reaches, and many orders of magnitude coarser
+            # than what could ever shift a whole percent of any travel
+            # time this integration supports.
+            elapsed_time = min(
+                elapsed_time,
+                2 * max(0.0, elapsed_time - EXTERNAL_MOVE_START_LATENCY_SECONDS),
+            )
+            elapsed_time = round(elapsed_time, 6)
 
         # Guard against a zero/negative travel time (corrupt or hand-edited
         # config data): dividing by it would raise ZeroDivisionError inside
@@ -1686,12 +2216,13 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             if self._target_position is not None:
                 new_pos = max(new_pos, self._target_position)
         else:
-            return
+            return False
 
         previous_position = self._attr_current_cover_position
         self._attr_current_cover_position = max(0, min(100, int(new_pos)))
         self._attr_is_closed = self._attr_current_cover_position == 0
-        if self._attr_current_cover_position != previous_position:
+        position_changed = self._attr_current_cover_position != previous_position
+        if position_changed:
             self._record_position_update(
                 source=self._position_update_source,
                 direction="opening" if self._attr_is_opening else "closing",
@@ -1707,6 +2238,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             elapsed_time,
             travel_time,
         )
+        return position_changed
 
     async def async_open_cover(
         self, *, _preserve_target: bool = False, **kwargs: Any
@@ -1724,7 +2256,16 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._command_in_flight's own comment in __init__ for why this
         needs to cover the method's *entire* body, every exit path
         included, not just its first await.
+
+        cancel_pending_move() runs first, unconditionally, the same as
+        async_stop_cover()'s own identical first line - needed here now
+        too since control_blind_stop()'s own best-effort extra resends run
+        detached in the background after a stop already returns (see that
+        method's own docstring in api.py): without this, one of those
+        stale resends could still land after this new move has already
+        started and silently re-stop it.
         """
+        self._api.cancel_pending_move(self._command_device_id)
         if not _preserve_target:
             # A plain open request always means "go all the way to 100" -
             # clear any stale target left over from an earlier partial move.
@@ -1763,6 +2304,20 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         )
         if not is_redundant_resend:
             await self._async_cancel_position_tracking("new open command")
+            # Reset here, unconditionally, rather than only in the
+            # take-over block further down: that block only runs once the
+            # write below actually succeeds, but this cancel already tore
+            # down whatever was live - including a guess - regardless of
+            # whether the write then succeeds or fails. Found in review:
+            # leaving this for the take-over block alone meant a live
+            # guess that lost the race against a failed write kept
+            # self._position_tracking_is_guessed stuck at True with no
+            # live task left to clear it - safe (no durable write ever
+            # reads a stale True as true, since nothing here sets
+            # durable=True with it still set), but it could later make an
+            # unrelated, genuine EVENT_STOPPED discard a known position to
+            # unknown for no reason.
+            self._position_tracking_is_guessed = False
         self.async_write_ha_state()
         # Waits for any other transmission in flight, then retries until
         # the stick actually accepts the write rather than attempting once -
@@ -1841,6 +2396,8 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         ):
             self._attr_is_opening = True
             self._attr_is_closing = False
+            self._last_confirmed_direction = "opening"
+            self._position_tracking_is_guessed = False
             self._move_start_position = self._attr_current_cover_position
             # Plain time.monotonic(), not pushed into the future - see
             # stop_lead_percent's own comment in _async_position_update_loop()
@@ -1851,6 +2408,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             # an intermediate stop's own trigger instant, already compensated
             # for on purpose, rather than responsiveness on every move.
             self._move_start_time = time.monotonic()
+            self._move_start_backdated = False
             self._start_position_tracking()
         self.async_write_ha_state()
 
@@ -1866,8 +2424,10 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
 
     async def _async_close_cover_body(self, *, _preserve_target: bool = False) -> None:
         """The actual work of async_close_cover() - see async_open_cover()'s
-        own mirror of this split for why it exists.
+        own mirror of this split for why it exists, including its own
+        cancel_pending_move() first line.
         """
+        self._api.cancel_pending_move(self._command_device_id)
         if not _preserve_target:
             # Same reasoning as async_open_cover: a plain close always targets
             # 0, so drop any stale partial-move target first.
@@ -1906,6 +2466,10 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         )
         if not is_redundant_resend:
             await self._async_cancel_position_tracking("new close command")
+            # See async_open_cover()'s own mirror of this point for why
+            # this reset belongs here, unconditionally, rather than only
+            # in the take-over block further down.
+            self._position_tracking_is_guessed = False
         self.async_write_ha_state()
         # Same retry-until-accepted write, same reasoning, as
         # async_open_cover() above. Also the same: tracking is deliberately
@@ -1964,10 +2528,13 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         ):
             self._attr_is_opening = False
             self._attr_is_closing = True
+            self._last_confirmed_direction = "closing"
+            self._position_tracking_is_guessed = False
             self._move_start_position = self._attr_current_cover_position
             # Plain time.monotonic() - see async_open_cover()'s own mirror of
             # this point for why.
             self._move_start_time = time.monotonic()
+            self._move_start_backdated = False
             self._start_position_tracking()
         self.async_write_ha_state()
 
@@ -2011,6 +2578,90 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         resumes - the matching re-checks below (for self._target_position,
         for StopOutcome.FAILED's own restore, and in the general fallback)
         all guard against clobbering that newer call's own live state.
+
+        previous_position/the direction recorded to diagnostics further
+        below mirror _apply_decoded_event()'s own STOPPED branch fix, for
+        the identical reason: previous_position reads
+        self._move_start_position (where this move actually began), not
+        the live estimate's own last tick, and the direction reports
+        whichever way the blind was actually moving right up until this
+        stop landed - read from was_opening_before_stop/
+        was_closing_before_stop above, since self._attr_is_opening/
+        self._attr_is_closing are already cleared by the time the
+        diagnostics call below is reached - falling back to "stop" only
+        when neither was actually true (a stop pressed on an already-
+        stationary cover, with no move in progress to report a direction
+        for). Found in review: this method runs for a stop Home Assistant
+        itself issues (its own Stop button, a script or automation calling
+        cover.stop_cover), a different trigger from _apply_decoded_event()'s
+        own STOPPED branch, which only runs for a hardware-echo-confirmed
+        stop - so the same previous-position/direction fix had to be
+        applied here separately; neither branch calls the other.
+
+        Likewise mirrored, in part: whether this stop's own diagnostics
+        record counts as durable enough to refresh CONF_LAST_CONFIRMED_
+        POSITION. An untargeted, CONFIRMED stop landing within NEAR_END_
+        STOP_SNAP_TOLERANCE_PERCENT of an edge, having also started within
+        that same tolerance of the opposite edge, snaps to the exact
+        endstop and is recorded durable - a Home-Assistant-issued stop can
+        land at a true endstop too, not only a hardware-echo-confirmed one.
+
+        This method deliberately keeps *both* conditions - landed near an
+        edge *and* started near the opposite one - even though
+        _apply_decoded_event()'s own STOPPED branch has since dropped the
+        second one (see NEAR_END_STOP_SNAP_TOLERANCE_PERCENT's own comment
+        in const.py for why that branch could safely relax it): that
+        branch only ever runs for an untargeted move, which this
+        integration's own open/close commands always are too, so nothing
+        reaching it ever represents a deliberately chosen *arbitrary*
+        near-edge position. A stop Home Assistant itself issues is
+        different - the whole point of a manual Stop press, a script, or an
+        automation calling cover.stop_cover is to land wherever it was
+        asked to, including deliberately a few percent short of an edge -
+        so dropping the opposite-edge-start requirement here too would
+        silently override exactly that choice. Keeping it means this
+        method still only snaps a stop that looks like a genuine full-range
+        traversal, not any stop that merely happens to land close to 0/100.
+
+        Requiring CONFIRMED in addition is this method's own extra
+        condition, with nothing equivalent in the branch it otherwise
+        mirrors: that branch only ever runs once a STOPPED event has
+        actually arrived, which is itself the confirmation, while this
+        method actively sends the stop and can genuinely not know whether
+        it landed at all when the outcome comes back UNCONFIRMED - found
+        in review, since without it a write nothing confirms the stick (let
+        alone the motor) ever received could still snap and durably persist
+        purely because the pure elapsed-time estimate happened to land near
+        an edge. Every other stop - the far more common mid-travel case,
+        and any stop at all when not CONFIRMED - keeps _update_position()'s
+        raw elapsed-time estimate and is never durable, exactly as before.
+
+        Position tracking being left running throughout, as described
+        above, still means the final estimate below is as of whenever
+        control_blind_stop() happens to return. stop_acked_at_out corrects
+        for that: it receives the exact accept moment from
+        control_blind_stop() (see that parameter's own paragraph there for
+        why the list needs no guarding against another call's own
+        timestamp), and, only when confirmed, the position below is
+        computed as of that moment plus the usual STOP_COMMAND_LATENCY_
+        SECONDS motor-reaction allowance, clamped to never read later than
+        right now. Every other case keeps reading the position as of right
+        now, exactly as before this fix - found in review.
+
+        control_blind_stop() itself used to return only once its own
+        best-effort extra resends were done, however long after the
+        primary accept that took - so even with the as_of correction just
+        above giving the *final* estimate the right answer, position
+        tracking's own live 0.2s ticks in between kept visibly advancing
+        the dashboard for that whole extra stretch, since nothing had told
+        them a stop was already confirmed. Reported directly from
+        real-world use: the blind stopped immediately, but the dashboard
+        kept counting down for another second or two before (invisibly)
+        correcting itself. control_blind_stop() now returns right after
+        the primary accept instead, its own resends detached into the
+        background from there (see that method's own docstring in api.py)
+        - closing the gap this correction was papering over rather than
+        only compensating for it after the fact.
         """
         # First, before any other statement: ends this device's own move
         # retry loop now so it cannot resend the open/close command after
@@ -2031,8 +2682,11 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         # has already taken over this device while this call was suspended.
         was_opening_before_stop = self._attr_is_opening
         was_closing_before_stop = self._attr_is_closing
+        stop_acked_at_out: list[float] = []
         stop_outcome = await self._api.control_blind_stop(
-            self._command_enum, device_id=self._command_device_id
+            self._command_enum,
+            device_id=self._command_device_id,
+            acked_at_out=stop_acked_at_out,
         )
         if stop_outcome is StopOutcome.FAILED:
             # The stop never reached the stick. Nothing else has been touched
@@ -2086,11 +2740,39 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
 
         # Only now, with a write actually done, is it safe to stop the
         # background tracking loop and read its estimate.
-        previous_position = self._attr_current_cover_position
+        #
+        # Not simply self._attr_current_cover_position: diagnostics only
+        # ever keeps the single most recent record per device (see
+        # api.get_last_position_update()), and the live loop just below
+        # (_update_position(), called every 0.2s while moving) already
+        # overwrites that record on every elapsed-time tick that crosses a
+        # new whole percent - so by the time this stop's own write has
+        # actually gone out, the one entry a person can see almost always
+        # already shows "previous == new", even after a long, genuine
+        # move. self._move_start_position - set once, when this move
+        # actually began, and left untouched by every intermediate tick
+        # since - makes that one visible entry span the whole move
+        # instead. Falls back to the live position itself when no move was
+        # ever tracked in the first place, e.g. a stop pressed on an
+        # already-stationary cover. See _apply_decoded_event()'s own
+        # STOPPED branch and this method's own docstring for the
+        # identical fix, found there first.
+        previous_position = (
+            self._attr_current_cover_position
+            if self._move_start_position is None
+            else self._move_start_position
+        )
         confirmed = stop_outcome is StopOutcome.CONFIRMED
         self._position_source_kind = "HA command" if confirmed else "unconfirmed stop"
         self._full_travel_resync_direction = None
         self._position_update_source = "Home Assistant stop command"
+        # See this method's own docstring for the full reasoning.
+        stop_position_as_of = None
+        if confirmed and stop_acked_at_out:
+            stop_position_as_of = min(
+                stop_acked_at_out[0] + STOP_COMMAND_LATENCY_SECONDS,
+                time.monotonic(),
+            )
         # Deliberately not touched here either way: self._target_position
         # was already cleared to None at the top of this method. If it is
         # not None here, a different, newer async_set_cover_position() call's
@@ -2107,11 +2789,97 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                 self._target_position,
             )
         await self._async_cancel_position_tracking("Home Assistant stop command")
-        self._update_position()
+        self._update_position(as_of=stop_position_as_of)
+        # Captured before the two flags below are cleared, from
+        # was_opening_before_stop/was_closing_before_stop rather than
+        # self._attr_is_opening/self._attr_is_closing directly: a different,
+        # newer move claiming this device would already have returned above,
+        # so these still agree at this point, but reading the two locals
+        # already captured for that check keeps this independent of exactly
+        # when the two attributes themselves get cleared just below. "stop"
+        # alone said less than this cover had actually just been doing, for
+        # the far more common case of a real move actually in progress right
+        # up until this stop - see this method's own docstring. Kept as the
+        # fallback for the one case where neither was actually true: a stop
+        # pressed on an already-stationary cover, with nothing in progress
+        # to report a direction for.
+        if was_opening_before_stop:
+            executed_direction = "opening"
+        elif was_closing_before_stop:
+            executed_direction = "closing"
+        else:
+            executed_direction = "stop"
+        # Deliberately keeps both the landed-near-an-edge check and the
+        # started-near-the-opposite-edge one, unlike _apply_decoded_event()'s
+        # own STOPPED branch, which has since dropped the second - see this
+        # method's own docstring, and NEAR_END_STOP_SNAP_TOLERANCE_PERCENT's
+        # own comment in const.py, for why a Home-Assistant-issued stop
+        # keeps needing both: unlike an untargeted remote/wall-switch/strap-
+        # winder press, a manual Stop/script/automation can genuinely mean
+        # "stop deliberately a few percent short of this edge". Uses
+        # was_closing_before_stop/was_opening_before_stop rather than
+        # self._attr_is_closing/self._attr_is_opening for the same reason
+        # executed_direction above does. The self._target_position check
+        # excludes the one case where a racing async_set_cover_position()
+        # call already claimed this slot for its own live target during
+        # the control_blind_stop() await above (see the "Deliberately not
+        # touched here either way" comment above) - that target's own
+        # eventual arrival, not this stale stop, decides whether *that*
+        # move ends at a real endstop. Read on _record_position_update()'s
+        # own durable= argument below - found in review: without this, a
+        # Home-Assistant-issued stop landing exactly at a true endstop
+        # never refreshed CONF_LAST_CONFIRMED_POSITION, unlike the
+        # identical hardware-echo-confirmed case this mirrors.
+        #
+        # Also requires confirmed (StopOutcome.CONFIRMED, captured above as
+        # this same local): also found in review, as a second, independent
+        # gap in the first version of this fix. An UNCONFIRMED outcome
+        # means nothing here knows whether the stick - let alone the motor
+        # - ever actually received this stop, so neither the snap nor a
+        # durable write below it would be justified; the raw elapsed-time
+        # estimate is exactly as uncertain near an edge as anywhere else in
+        # that case. _apply_decoded_event()'s own STOPPED branch has no
+        # equivalent check because it has no equivalent gap: it only ever
+        # runs once a STOPPED event has actually arrived, which is itself
+        # the confirmation, whereas this method actively sends the stop and
+        # must consider the two kinds of confidence - was the write
+        # accepted, and does the landing position look like a real endstop
+        # - separately.
+        position_snapped_to_endstop = False
+        if (
+            confirmed
+            and self._attr_current_cover_position is not None
+            and self._target_position is None
+            and self._move_start_position is not None
+            and (
+                (
+                    was_closing_before_stop
+                    and self._attr_current_cover_position
+                    <= NEAR_END_STOP_SNAP_TOLERANCE_PERCENT
+                    and self._move_start_position
+                    >= 100 - NEAR_END_STOP_SNAP_TOLERANCE_PERCENT
+                )
+                or (
+                    was_opening_before_stop
+                    and self._attr_current_cover_position
+                    >= 100 - NEAR_END_STOP_SNAP_TOLERANCE_PERCENT
+                    and self._move_start_position
+                    <= NEAR_END_STOP_SNAP_TOLERANCE_PERCENT
+                )
+            )
+        ):
+            self._attr_current_cover_position = 0 if was_closing_before_stop else 100
+            # _update_position() already set this once above for its own raw
+            # estimate; redone here since the snap just above can have moved
+            # the position again since then (see _apply_decoded_event()'s own
+            # STOPPED branch for the identical follow-up reasoning).
+            self._attr_is_closed = self._attr_current_cover_position == 0
+            position_snapped_to_endstop = True
         self._attr_is_opening = False
         self._attr_is_closing = False
         self._move_start_time = None
         self._move_start_position = None
+        self._position_tracking_is_guessed = False
         if not confirmed:
             # UNCONFIRMED: logged, not retried - staying responsive matters
             # more here than for the background auto-stop-at-target loop. The
@@ -2124,10 +2892,14 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             )
         self._record_position_update(
             source=self._position_update_source,
-            direction="stop",
+            direction=executed_direction,
             previous_position=previous_position,
             new_position=self._attr_current_cover_position,
             status="estimated" if confirmed else "estimated/unconfirmed",
+            # Only durable when the block above actually snapped to an
+            # exact endstop - see this method's own docstring and that
+            # block's own comment for the full reasoning.
+            durable=position_snapped_to_endstop,
         )
         self.async_write_ha_state()
 
