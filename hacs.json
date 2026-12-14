@@ -1,7 +1,7 @@
 {
   "name": "Schellenberg USB",
   "content_in_root": false,
-  "homeassistant": "2025.3.0",
+  "homeassistant": "2026.9.0",
   "zip_release": true,
   "filename": "schellenberg_usb.zip"
 }

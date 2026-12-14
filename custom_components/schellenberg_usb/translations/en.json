@@ -192,6 +192,10 @@
             "open_time_seconds": "Open time",
             "close_time_seconds": "Close time",
             "invert_direction": "Invert open/close direction",
+            "move_extra_resends": "Extra move command resends",
+            "stop_extra_resends": "Extra stop command resends",
+            "move_resend_delay_seconds": "Move command resend delay",
+            "stop_resend_delay_seconds": "Stop command resend delay",
             "secondary_status_identities": "Additional status identities (optional)"
           },
           "submit": "Save"
@@ -215,6 +219,8 @@
         "invalid_device_id": "Device ID must contain exactly 6 hexadecimal characters.",
         "invalid_device_enum": "Enum value must contain exactly 2 hexadecimal characters.",
         "invalid_travel_time": "Travel time must be greater than zero.",
+        "invalid_resend_count": "Resend count must not be negative.",
+        "invalid_resend_delay": "Resend delay must not be negative.",
         "already_configured": "This device is already configured.",
         "initial_state_required": "Please select whether the shutter is currently fully open or fully closed before proceeding.",
         "test_direction_required": "Please select which shutter movement direction should be tested before proceeding.",

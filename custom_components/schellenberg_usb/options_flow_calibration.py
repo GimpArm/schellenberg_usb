@@ -12,7 +12,9 @@ fresh pairing turns the result into a brand-new subentry, a
 recalibration updates the existing one instead; see
 enable_subentry_creation()/disable_subentry_creation() for how each
 flow selects its own route, and async_step_calibration_complete() for
-where that split actually happens.
+where that split actually happens. Imports `probatio` (not `voluptuous`)
+for schema validation - see `__init__.py`'s own docstring and import
+comment for why.
 """
 
 from __future__ import annotations
@@ -23,7 +25,9 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
-import voluptuous as vol
+# See __init__.py's own import comment for why probatio replaces
+# voluptuous here.
+import probatio
 from homeassistant.config_entries import (
     ConfigSubentryFlow,
     SubentryFlowResult,
@@ -65,7 +69,7 @@ from .const import (
     STATUS_IDENTITY_SOURCE_CALIBRATION,
     STATUS_IDENTITY_SOURCE_UNKNOWN,
 )
-from .identities import normalize_status_identity
+from .identities import StatusIdentity, normalize_status_identity
 from .runtime_translation_text import (
     runtime_translation_text as _runtime_translation_text,
 )
@@ -264,20 +268,21 @@ class CalibrationFlowHandler:
         api = self._capture_api
         if api is None:
             return
-        # Same foreign-id set _wait_for_movement_start() already uses to
-        # keep a different, already-paired blind's own movement from
+        # Same foreign-identity set _wait_for_movement_start() already uses
+        # to keep a different, already-paired blind's own movement from
         # falsely satisfying *this* blind's movement-detected wait (see
         # that method's own comment) - without also passing it here, that
         # other blind's real frames, captured into this same hub-wide
         # buffer regardless of either protection, could still outscore
-        # this blind's own and get chosen as its identity instead. The
-        # wait was already scoped this way; the actual
-        # identity decision below was not.
-        foreign_device_ids: frozenset[str] = (self._selected_device or {}).get(
-            "foreign_capture_device_ids"
-        ) or frozenset()
+        # this blind's own and get chosen as its identity instead. Keyed by
+        # the full (device_id, enum) identity, not device_id alone, for the
+        # same reason as there: a multi-channel remote's shared sender ID
+        # must not make this blind's own frames look foreign to itself.
+        foreign_identities: frozenset[StatusIdentity] = (
+            self._selected_device or {}
+        ).get("foreign_capture_device_ids") or frozenset()
         self._calibration_discovery_result = api.finish_status_frame_capture(
-            end_reason=end_reason, exclude_device_ids=foreign_device_ids
+            end_reason=end_reason, exclude_device_ids=foreign_identities
         )
         self._capture_active = False
         self._capture_api = None
@@ -510,7 +515,7 @@ class CalibrationFlowHandler:
 
         return self.flow.async_show_form(
             step_id="calibration_initial_state",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
                     # A third, clearly non-answer placeholder option occupies
                     # the "list" (radio) rendering's highlighted first slot,
@@ -520,7 +525,7 @@ class CalibrationFlowHandler:
                     # placeholder (or anything other than "open"/"closed",
                     # belt and braces) is rejected above with an explicit
                     # on-screen error instead of silently defaulting.
-                    vol.Required("initial_state"): selector.SelectSelector(
+                    probatio.Required("initial_state"): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=["unselected", "open", "closed"],
                             mode=selector.SelectSelectorMode.LIST,
@@ -575,7 +580,7 @@ class CalibrationFlowHandler:
         if user_input is None:
             return self.flow.async_show_form(
                 step_id="calibration_open_instruction",
-                data_schema=vol.Schema({}),
+                data_schema=probatio.Schema({}),
                 description_placeholders={
                     "device_name": self._selected_device["name"],
                 },
@@ -592,7 +597,7 @@ class CalibrationFlowHandler:
             errors["base"] = "unknown"
             return self.flow.async_show_form(
                 step_id="calibration_open_instruction",
-                data_schema=vol.Schema({}),
+                data_schema=probatio.Schema({}),
                 description_placeholders={
                     "device_name": self._selected_device["name"],
                 },
@@ -623,7 +628,7 @@ class CalibrationFlowHandler:
                 errors["base"] = "calibration_start_timeout"
                 return self.flow.async_show_form(
                     step_id="calibration_open_instruction",
-                    data_schema=vol.Schema({}),
+                    data_schema=probatio.Schema({}),
                     description_placeholders={
                         "device_name": self._selected_device["name"],
                     },
@@ -644,7 +649,7 @@ class CalibrationFlowHandler:
                 errors["base"] = "calibration_timeout"
                 return self.flow.async_show_form(
                     step_id="calibration_open_instruction",
-                    data_schema=vol.Schema({}),
+                    data_schema=probatio.Schema({}),
                     description_placeholders={
                         "device_name": self._selected_device["name"],
                     },
@@ -672,7 +677,7 @@ class CalibrationFlowHandler:
             errors["base"] = "unknown"
             return self.flow.async_show_form(
                 step_id="calibration_open_instruction",
-                data_schema=vol.Schema({}),
+                data_schema=probatio.Schema({}),
                 description_placeholders={
                     "device_name": self._selected_device["name"],
                 },
@@ -701,7 +706,7 @@ class CalibrationFlowHandler:
         if user_input is None:
             return self.flow.async_show_form(
                 step_id="calibration_close_instruction",
-                data_schema=vol.Schema({}),
+                data_schema=probatio.Schema({}),
                 description_placeholders={
                     "device_name": self._selected_device["name"],
                 },
@@ -718,7 +723,7 @@ class CalibrationFlowHandler:
             errors["base"] = "unknown"
             return self.flow.async_show_form(
                 step_id="calibration_close_instruction",
-                data_schema=vol.Schema({}),
+                data_schema=probatio.Schema({}),
                 description_placeholders={
                     "device_name": self._selected_device["name"],
                 },
@@ -737,7 +742,7 @@ class CalibrationFlowHandler:
                 errors["base"] = "calibration_start_timeout"
                 return self.flow.async_show_form(
                     step_id="calibration_close_instruction",
-                    data_schema=vol.Schema({}),
+                    data_schema=probatio.Schema({}),
                     description_placeholders={
                         "device_name": self._selected_device["name"],
                     },
@@ -758,7 +763,7 @@ class CalibrationFlowHandler:
                 errors["base"] = "calibration_timeout"
                 return self.flow.async_show_form(
                     step_id="calibration_close_instruction",
-                    data_schema=vol.Schema({}),
+                    data_schema=probatio.Schema({}),
                     description_placeholders={
                         "device_name": self._selected_device["name"],
                     },
@@ -786,7 +791,7 @@ class CalibrationFlowHandler:
             errors["base"] = "unknown"
             return self.flow.async_show_form(
                 step_id="calibration_close_instruction",
-                data_schema=vol.Schema({}),
+                data_schema=probatio.Schema({}),
                 description_placeholders={
                     "device_name": self._selected_device["name"],
                 },
@@ -975,7 +980,7 @@ class CalibrationFlowHandler:
 
         return self.flow.async_show_form(
             step_id="calibration_complete",
-            data_schema=vol.Schema({}),
+            data_schema=probatio.Schema({}),
             description_placeholders={
                 "device_name": self._selected_device["name"],
                 "open_time": f"{self._open_time:.2f}",
@@ -1017,14 +1022,15 @@ class CalibrationFlowHandler:
         if self._selected_device is None:
             return False
         device_id = self._selected_device["id"]
-        # Device ids positively confirmed to belong to some *other*,
-        # already-paired blind on this hub - never this one's own
-        # not-yet-confirmed identity, see _foreign_capture_device_ids()'s
-        # own docstring in config_flow.py (both set_selected_device() call
-        # sites always provide this key; the empty-frozenset default below
-        # only guards a handler used directly in a test without going
-        # through either of them).
-        foreign_device_ids: frozenset[str] = (
+        device_enum = self._selected_device["enum"]
+        # (device_id, enum) identities positively confirmed to belong to
+        # some *other*, already-paired blind on this hub - never this
+        # one's own not-yet-confirmed identity, see
+        # _foreign_capture_device_ids()'s own docstring in config_flow.py
+        # (both set_selected_device() call sites always provide this key;
+        # the empty-frozenset default below only guards a handler used
+        # directly in a test without going through either of them).
+        foreign_identities: frozenset[StatusIdentity] = (
             self._selected_device.get("foreign_capture_device_ids") or frozenset()
         )
         self._wait_event = asyncio.Event()
@@ -1036,7 +1042,9 @@ class CalibrationFlowHandler:
                 self.flow.hass.loop.call_soon_threadsafe(self._wait_event.set)
 
         @callback
-        def handle_capture_event(_captured_device_id: str, command: str) -> None:
+        def handle_capture_event(
+            _captured_device_id: str, _captured_enum: str, command: str
+        ) -> None:
             """Wake the wait on a not-yet-confirmed device's matching frame.
 
             The hub-wide fallback for a blind whose real device id is not
@@ -1044,26 +1052,32 @@ class CalibrationFlowHandler:
             reject frames already attributed to a *different* blind.
             """
             # Unlike handle_device_event above (whose signal name already
-            # encodes device_id), this hub-wide fallback fires for every
-            # device's frames while a capture window is open (see
-            # SIGNAL_DEVICE_EVENT_CAPTURE's own comment in api.py) - without
-            # this check a *different*, unrelated blind moving on the same
-            # hub at the same moment would be a false positive for this
-            # one, corrupting the open/close time being measured here. Only
-            # ever rejects a frame positively attributed to one of those
-            # other blinds; anything not yet claimed by anyone - including
-            # this same blind's own not-yet-confirmed real identity, exactly
+            # encodes the full identity), this hub-wide fallback fires for
+            # every device's frames while a capture window is open (see
+            # SIGNAL_DEVICE_EVENT_CAPTURE's own comment in const.py) -
+            # without this check a *different*, unrelated blind moving on
+            # the same hub at the same moment would be a false positive for
+            # this one, corrupting the open/close time being measured here.
+            # Only ever rejects a frame positively attributed to one of
+            # those other blinds' own confirmed identities; anything not
+            # yet claimed by anyone - including this same blind's own
+            # not-yet-confirmed real identity, and including a frame that
+            # shares this blind's own device_id but not its enum, exactly
             # the case this fallback exists for - is still accepted.
             if command != event_type or not self._wait_event:
                 return
-            if _captured_device_id.strip().upper() in foreign_device_ids:
+            captured_identity = (
+                _captured_device_id.strip().upper(),
+                _captured_enum.strip().upper(),
+            )
+            if captured_identity in foreign_identities:
                 return
             self.flow.hass.loop.call_soon_threadsafe(self._wait_event.set)
 
         self._event_listener_unsubs = [
             async_dispatcher_connect(
                 self.flow.hass,
-                f"{SIGNAL_DEVICE_EVENT}_{device_id}",
+                f"{SIGNAL_DEVICE_EVENT}_{device_id}_{device_enum}",
                 handle_device_event,
             ),
             async_dispatcher_connect(

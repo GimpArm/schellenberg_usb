@@ -192,6 +192,10 @@
             "open_time_seconds": "Durée d'ouverture",
             "close_time_seconds": "Durée de fermeture",
             "invert_direction": "Inverser le sens d'ouverture/fermeture",
+            "move_extra_resends": "Renvois supplémentaires de la commande de mouvement",
+            "stop_extra_resends": "Renvois supplémentaires de la commande d'arrêt",
+            "move_resend_delay_seconds": "Délai avant renvoi de la commande de mouvement",
+            "stop_resend_delay_seconds": "Délai avant renvoi de la commande d'arrêt",
             "secondary_status_identities": "Identités de statut supplémentaires (facultatif)"
           },
           "submit": "Enregistrer"
@@ -215,6 +219,8 @@
         "invalid_device_id": "L'ID de l'appareil doit contenir exactement 6 caractères hexadécimaux.",
         "invalid_device_enum": "L'énumération doit contenir exactement 2 caractères hexadécimaux.",
         "invalid_travel_time": "La durée de course doit être supérieure à zéro.",
+        "invalid_resend_count": "Le nombre de renvois ne doit pas être négatif.",
+        "invalid_resend_delay": "Le délai entre les renvois ne doit pas être négatif.",
         "already_configured": "Cet appareil est déjà configuré.",
         "initial_state_required": "Veuillez indiquer si le volet est actuellement complètement ouvert ou complètement fermé avant de continuer.",
         "test_direction_required": "Veuillez indiquer quelle direction de mouvement du volet doit être testée avant de continuer.",

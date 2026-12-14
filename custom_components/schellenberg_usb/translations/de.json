@@ -192,6 +192,10 @@
             "open_time_seconds": "Öffnungszeit",
             "close_time_seconds": "Schließzeit",
             "invert_direction": "Öffnungs-/Schließrichtung umkehren",
+            "move_extra_resends": "Zusätzliche Wiederholungen des Fahrbefehls",
+            "stop_extra_resends": "Zusätzliche Wiederholungen des Stoppbefehls",
+            "move_resend_delay_seconds": "Verzögerung vor Wiederholung des Fahrbefehls",
+            "stop_resend_delay_seconds": "Verzögerung vor Wiederholung des Stoppbefehls",
             "secondary_status_identities": "Zusätzliche Statusidentitäten (optional)"
           },
           "submit": "Speichern"
@@ -215,6 +219,8 @@
         "invalid_device_id": "Die Geräte-ID muss genau 6 Hexadezimalzeichen enthalten.",
         "invalid_device_enum": "Der Enum-Wert muss genau 2 Hexadezimalzeichen enthalten.",
         "invalid_travel_time": "Die Laufzeit muss größer als null sein.",
+        "invalid_resend_count": "Die Anzahl der Wiederholungen darf nicht negativ sein.",
+        "invalid_resend_delay": "Die Verzögerung zwischen Wiederholungen darf nicht negativ sein.",
         "already_configured": "Dieses Gerät ist bereits konfiguriert.",
         "initial_state_required": "Bitte wählen Sie aus, ob der Rollladen aktuell vollständig geöffnet oder vollständig geschlossen ist, bevor Sie fortfahren.",
         "test_direction_required": "Bitte wählen Sie aus, welche Rollladenfahrtrichtung getestet werden soll, bevor Sie fortfahren.",

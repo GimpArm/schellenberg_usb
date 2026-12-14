@@ -146,6 +146,7 @@ async def test_blind_diagnostics_includes_last_frame_and_position_data(
     }
     connected_api.record_position_update(
         "ABCDEF",
+        "10",
         source="frame",
         direction="opening",
         previous_position=0,

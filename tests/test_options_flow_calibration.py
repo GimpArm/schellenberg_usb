@@ -228,7 +228,7 @@ async def _advance_through_open_leg(
         hass.config_entries.subentries.async_configure(flow_id, user_input={})
     )
     await wait_for_registration()  # _wait_for_movement_start is now listening
-    signal = f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}"
+    signal = f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}_{DEVICE_ENUM}"
     async_dispatcher_send(hass, signal, EVENT_STARTED_MOVING_UP)
     await wait_for_registration()  # _wait_for_stop_event is now listening
     async_dispatcher_send(hass, signal, EVENT_STOPPED)
@@ -309,10 +309,14 @@ async def test_full_open_and_close_legs_reach_the_summary_with_measured_times(
     )
     await wait_for_registration()  # _wait_for_movement_start is now listening
     async_dispatcher_send(
-        hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}", EVENT_STARTED_MOVING_DOWN
+        hass,
+        f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}_{DEVICE_ENUM}",
+        EVENT_STARTED_MOVING_DOWN,
     )
     await wait_for_registration()  # _wait_for_stop_event is now listening
-    async_dispatcher_send(hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}", EVENT_STOPPED)
+    async_dispatcher_send(
+        hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}_{DEVICE_ENUM}", EVENT_STOPPED
+    )
     result = await task
 
     assert result["type"] is FlowResultType.FORM
@@ -335,20 +339,21 @@ async def test_differing_status_identity_still_completes_via_capture_signal(
     connected_api: SchellenbergUsbApi,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A motor whose status frames carry a different id than DEVICE_ID.
+    """A motor whose status frames carry a different identity than DEVICE_ID/
+    DEVICE_ENUM.
 
     Regression test: if _wait_for_movement_start()/_wait_for_stop_event()
-    listened only on SIGNAL_DEVICE_EVENT_{DEVICE_ID} - the command/pairing
-    identity learned during pairing - a physical device whose status
-    (receive) identity differs from that command identity - a
+    listened only on SIGNAL_DEVICE_EVENT_{DEVICE_ID}_{DEVICE_ENUM} - the
+    command/pairing identity learned during pairing - a physical device
+    whose status (receive) identity differs from that command identity - a
     protocol-documented possibility, see README.md's "Advanced protocol
     notes" - would never satisfy that wait, so calibration would time
     out even though the motor genuinely moved. Every signal below is sent
     only on the capture-wide SIGNAL_DEVICE_EVENT_CAPTURE channel, tagged
-    with a *different* device id ("FEDCBA") than the one being
-    calibrated (DEVICE_ID) - exactly what api.py's _handle_message() would
-    broadcast for such a device - and calibration must still reach
-    calibration_complete rather than time out.
+    with a *different* identity ("FEDCBA"/"77") than the one being
+    calibrated (DEVICE_ID/DEVICE_ENUM) - exactly what api.py's
+    _handle_message() would broadcast for such a device - and calibration
+    must still reach calibration_complete rather than time out.
     """
     entry, blind = _build_hub_with_blind(hass, connected_api)
     result = await _start_calibrate_flow(hass, entry, blind)
@@ -364,10 +369,12 @@ async def test_differing_status_identity_still_completes_via_capture_signal(
     )
     await wait_for_registration()  # _wait_for_movement_start is now listening
     async_dispatcher_send(
-        hass, SIGNAL_DEVICE_EVENT_CAPTURE, "FEDCBA", EVENT_STARTED_MOVING_UP
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, "FEDCBA", "77", EVENT_STARTED_MOVING_UP
     )
     await wait_for_registration()  # _wait_for_stop_event is now listening
-    async_dispatcher_send(hass, SIGNAL_DEVICE_EVENT_CAPTURE, "FEDCBA", EVENT_STOPPED)
+    async_dispatcher_send(
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, "FEDCBA", "77", EVENT_STOPPED
+    )
     result = await task
     assert result["step_id"] == "calibration_close_instruction"
 
@@ -376,10 +383,12 @@ async def test_differing_status_identity_still_completes_via_capture_signal(
     )
     await wait_for_registration()  # _wait_for_movement_start is now listening
     async_dispatcher_send(
-        hass, SIGNAL_DEVICE_EVENT_CAPTURE, "FEDCBA", EVENT_STARTED_MOVING_DOWN
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, "FEDCBA", "77", EVENT_STARTED_MOVING_DOWN
     )
     await wait_for_registration()  # _wait_for_stop_event is now listening
-    async_dispatcher_send(hass, SIGNAL_DEVICE_EVENT_CAPTURE, "FEDCBA", EVENT_STOPPED)
+    async_dispatcher_send(
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, "FEDCBA", "77", EVENT_STOPPED
+    )
     result = await task
 
     assert result["type"] is FlowResultType.FORM
@@ -438,9 +447,10 @@ async def test_capture_signal_from_a_different_blind_does_not_satisfy_the_wait(
     )
     await wait_for_registration()  # _wait_for_movement_start is now listening
 
-    # The *other*, already-paired blind moves - must be ignored.
+    # The *other*, already-paired blind moves on its own confirmed
+    # identity - must be ignored.
     async_dispatcher_send(
-        hass, SIGNAL_DEVICE_EVENT_CAPTURE, "112233", EVENT_STARTED_MOVING_UP
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, "112233", "05", EVENT_STARTED_MOVING_UP
     )
     await asyncio.sleep(0.2)
     assert not task.done(), (
@@ -451,10 +461,95 @@ async def test_capture_signal_from_a_different_blind_does_not_satisfy_the_wait(
     # This blind's own frame, on the very same hub-wide channel, still
     # works exactly as before.
     async_dispatcher_send(
-        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, EVENT_STARTED_MOVING_UP
+        hass,
+        SIGNAL_DEVICE_EVENT_CAPTURE,
+        DEVICE_ID,
+        DEVICE_ENUM,
+        EVENT_STARTED_MOVING_UP,
     )
     await wait_for_registration()  # _wait_for_stop_event is now listening
-    async_dispatcher_send(hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, EVENT_STOPPED)
+    async_dispatcher_send(
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, DEVICE_ENUM, EVENT_STOPPED
+    )
+    result = await task
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "calibration_close_instruction"
+
+
+async def test_capture_signal_from_sibling_channel_sharing_device_id_is_excluded(
+    hass: HomeAssistant,
+    connected_api: SchellenbergUsbApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second, already-paired blind on a *different channel of the same
+    multi-channel remote* - same device_id as this one, different enum -
+    moving while this one is being recalibrated must not falsely satisfy
+    this one's movement-start wait, and this one's own frames must still
+    get through despite sharing that device_id. Before this fix,
+    _foreign_capture_device_ids() collected bare device_ids, so excluding
+    the sibling channel's frames would also have excluded this blind's
+    own; only the enum tells the two apart here. This scenario is reachable
+    at all only once _finish_pairing()'s own unique_id fix lets two such
+    blinds coexist in the first place.
+    """
+    entry, blind = _build_hub_with_blind(hass, connected_api)
+    sibling_channel = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_DEVICE_ID: DEVICE_ID,
+                CONF_DEVICE_ENUM: "20",
+                CONF_STATUS_DEVICE_ID: DEVICE_ID,
+                CONF_STATUS_ENUM: "20",
+                CONF_OPEN_TIME: 15.0,
+                CONF_CLOSE_TIME: 14.0,
+                CONF_INVERT_DIRECTION: False,
+            }
+        ),
+        subentry_type=SUBENTRY_TYPE_BLIND,
+        title="Sibling Channel Blind",
+        unique_id=f"{DEVICE_ID}_20",
+    )
+    hass.config_entries.async_add_subentry(entry, sibling_channel)
+
+    result = await _start_calibrate_flow(hass, entry, blind)
+    wait_for_registration = _spy_on_dispatcher_connect(monkeypatch)
+
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={"initial_state": "closed"}
+    )
+    assert result["step_id"] == "calibration_open_instruction"
+
+    task = asyncio.ensure_future(
+        hass.config_entries.subentries.async_configure(result["flow_id"], user_input={})
+    )
+    await wait_for_registration()  # _wait_for_movement_start is now listening
+
+    # The sibling channel moves, sharing DEVICE_ID but not DEVICE_ENUM -
+    # must be ignored.
+    async_dispatcher_send(
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, "20", EVENT_STARTED_MOVING_UP
+    )
+    await asyncio.sleep(0.2)
+    assert not task.done(), (
+        "a sibling channel's capture-signal frame, sharing this blind's "
+        "own device_id on a different enum, incorrectly satisfied this "
+        "blind's movement-start wait"
+    )
+
+    # This blind's own frame, despite sharing that same device_id, still
+    # works.
+    async_dispatcher_send(
+        hass,
+        SIGNAL_DEVICE_EVENT_CAPTURE,
+        DEVICE_ID,
+        DEVICE_ENUM,
+        EVENT_STARTED_MOVING_UP,
+    )
+    await wait_for_registration()  # _wait_for_stop_event is now listening
+    async_dispatcher_send(
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, DEVICE_ENUM, EVENT_STOPPED
+    )
     result = await task
 
     assert result["type"] is FlowResultType.FORM
@@ -540,10 +635,16 @@ async def test_calibration_excludes_other_blinds_frames_from_identity_result(
     connected_api._handle_message("ss051122330100000002")
 
     async_dispatcher_send(
-        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, EVENT_STARTED_MOVING_UP
+        hass,
+        SIGNAL_DEVICE_EVENT_CAPTURE,
+        DEVICE_ID,
+        DEVICE_ENUM,
+        EVENT_STARTED_MOVING_UP,
     )
     await wait_for_registration()  # _wait_for_stop_event is now listening
-    async_dispatcher_send(hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, EVENT_STOPPED)
+    async_dispatcher_send(
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, DEVICE_ENUM, EVENT_STOPPED
+    )
     result = await task
     assert result["step_id"] == "calibration_close_instruction"
 
@@ -552,10 +653,16 @@ async def test_calibration_excludes_other_blinds_frames_from_identity_result(
     )
     await wait_for_registration()  # _wait_for_movement_start is now listening
     async_dispatcher_send(
-        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, EVENT_STARTED_MOVING_DOWN
+        hass,
+        SIGNAL_DEVICE_EVENT_CAPTURE,
+        DEVICE_ID,
+        DEVICE_ENUM,
+        EVENT_STARTED_MOVING_DOWN,
     )
     await wait_for_registration()  # _wait_for_stop_event is now listening
-    async_dispatcher_send(hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, EVENT_STOPPED)
+    async_dispatcher_send(
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, DEVICE_ENUM, EVENT_STOPPED
+    )
     result = await task
 
     assert result["type"] is FlowResultType.FORM
@@ -617,10 +724,16 @@ async def test_calibration_capture_survives_a_reload_mid_flow(
     entry.runtime_data = SchellenbergUsbApi(hass, "/dev/fake-reloaded")
 
     async_dispatcher_send(
-        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, EVENT_STARTED_MOVING_UP
+        hass,
+        SIGNAL_DEVICE_EVENT_CAPTURE,
+        DEVICE_ID,
+        DEVICE_ENUM,
+        EVENT_STARTED_MOVING_UP,
     )
     await wait_for_registration()  # _wait_for_stop_event is now listening
-    async_dispatcher_send(hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, EVENT_STOPPED)
+    async_dispatcher_send(
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, DEVICE_ENUM, EVENT_STOPPED
+    )
     result = await task
     assert result["step_id"] == "calibration_close_instruction"
 
@@ -629,10 +742,16 @@ async def test_calibration_capture_survives_a_reload_mid_flow(
     )
     await wait_for_registration()  # _wait_for_movement_start is now listening
     async_dispatcher_send(
-        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, EVENT_STARTED_MOVING_DOWN
+        hass,
+        SIGNAL_DEVICE_EVENT_CAPTURE,
+        DEVICE_ID,
+        DEVICE_ENUM,
+        EVENT_STARTED_MOVING_DOWN,
     )
     await wait_for_registration()  # _wait_for_stop_event is now listening
-    async_dispatcher_send(hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, EVENT_STOPPED)
+    async_dispatcher_send(
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, DEVICE_ENUM, EVENT_STOPPED
+    )
     result = await task
 
     assert result["type"] is FlowResultType.FORM
@@ -661,10 +780,14 @@ async def test_recalibrating_persists_new_times_and_notifies_the_live_entity(
     )
     await wait_for_registration()  # _wait_for_movement_start is now listening
     async_dispatcher_send(
-        hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}", EVENT_STARTED_MOVING_DOWN
+        hass,
+        f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}_{DEVICE_ENUM}",
+        EVENT_STARTED_MOVING_DOWN,
     )
     await wait_for_registration()  # _wait_for_stop_event is now listening
-    async_dispatcher_send(hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}", EVENT_STOPPED)
+    async_dispatcher_send(
+        hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}_{DEVICE_ENUM}", EVENT_STOPPED
+    )
     result = await task
     assert result["step_id"] == "calibration_complete"
 
@@ -769,7 +892,7 @@ async def _advance_through_close_leg(
         hass.config_entries.subentries.async_configure(flow_id, user_input={})
     )
     await wait_for_registration()  # _wait_for_movement_start is now listening
-    signal = f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}"
+    signal = f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}_{DEVICE_ENUM}"
     async_dispatcher_send(hass, signal, EVENT_STARTED_MOVING_DOWN)
     await wait_for_registration()  # _wait_for_stop_event is now listening
     async_dispatcher_send(hass, signal, EVENT_STOPPED)
@@ -804,10 +927,14 @@ async def test_close_leg_first_then_open_leg_ends_at_open_position(
     )
     await wait_for_registration()  # _wait_for_movement_start is now listening
     async_dispatcher_send(
-        hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}", EVENT_STARTED_MOVING_UP
+        hass,
+        f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}_{DEVICE_ENUM}",
+        EVENT_STARTED_MOVING_UP,
     )
     await wait_for_registration()  # _wait_for_stop_event is now listening
-    async_dispatcher_send(hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}", EVENT_STOPPED)
+    async_dispatcher_send(
+        hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}_{DEVICE_ENUM}", EVENT_STOPPED
+    )
     result = await task
 
     assert result["type"] is FlowResultType.FORM
@@ -1127,7 +1254,9 @@ async def test_open_instruction_stop_timeout_shows_error_and_reshows_form(
     # 0.05s after it registers its own listener in turn.
     await wait_for_registration()
     async_dispatcher_send(
-        hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}", EVENT_STARTED_MOVING_UP
+        hass,
+        f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}_{DEVICE_ENUM}",
+        EVENT_STARTED_MOVING_UP,
     )
     # Deliberately never send EVENT_STOPPED - the stop wait must time out.
     result = await task
@@ -1188,10 +1317,14 @@ async def test_open_instruction_retry_after_timeout_reopens_the_capture(
     # Let the retry actually succeed too, proving the reopened capture is
     # a real, working one and not just a non-None placeholder.
     async_dispatcher_send(
-        hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}", EVENT_STARTED_MOVING_UP
+        hass,
+        f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}_{DEVICE_ENUM}",
+        EVENT_STARTED_MOVING_UP,
     )
     await wait_for_registration()
-    async_dispatcher_send(hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}", EVENT_STOPPED)
+    async_dispatcher_send(
+        hass, f"{SIGNAL_DEVICE_EVENT}_{DEVICE_ID}_{DEVICE_ENUM}", EVENT_STOPPED
+    )
     result = await task
 
     assert result["step_id"] == "calibration_close_instruction"

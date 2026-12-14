@@ -10,9 +10,7 @@ As of Home Assistant Core 2026.9, ``async_get_device_by_identifier`` exists
 as a stable, released config-entry-scoped device lookup.
 ``async_get_device_by_identifier_compat`` picks it up automatically via
 feature detection when present, and falls back to the older, unscoped
-``async_get_device(identifiers=...)`` on any release without it - which
-still matters here since this integration's declared minimum supported
-version (see hacs.json) predates 2026.9.
+``async_get_device(identifiers=...)`` on any release without it.
 
 Home Assistant Core 2026.10 also deprecated ``DeviceEntry.config_entries``,
 ``.config_entries_subentries``, and ``.primary_config_entry``: a device can

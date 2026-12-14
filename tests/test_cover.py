@@ -56,20 +56,27 @@ from custom_components.schellenberg_usb.const import (
     CONF_DEVICE_ID,
     CONF_INITIAL_POSITION,
     CONF_LAST_CONFIRMED_POSITION,
+    CONF_MOVE_RESEND_DELAY,
+    CONF_MOVE_RESENDS,
     CONF_OPEN_TIME,
     CONF_SERIAL_PORT,
     CONF_STATUS_DEVICE_ID,
     CONF_STATUS_ENUM,
     CONF_STATUS_IDENTITY_SOURCE,
+    CONF_STOP_RESEND_DELAY,
+    CONF_STOP_RESENDS,
     DOMAIN,
     EVENT_STARTED_MOVING_DOWN,
     EVENT_STARTED_MOVING_UP,
     EVENT_STOPPED,
-    EXTERNAL_MOVE_START_LATENCY_SECONDS,
+    MOVE_COMMAND_EXTRA_RESENDS,
+    MOVE_COMMAND_RESEND_DELAY_SECONDS,
     POSITION_UPDATE_LOOP_TIMEOUT_SECONDS,
     SIGNAL_DEVICE_EVENT,
     STATUS_IDENTITY_SOURCE_UNKNOWN,
+    STOP_COMMAND_EXTRA_RESENDS,
     STOP_COMMAND_LATENCY_SECONDS,
+    STOP_COMMAND_RESEND_DELAY_SECONDS,
     SUBENTRY_TYPE_BLIND,
 )
 from custom_components.schellenberg_usb.cover import (
@@ -165,7 +172,11 @@ async def test_async_open_cover_sends_up_via_control_blind_with_retry(
     await cover.async_open_cover()
 
     api.control_blind_with_retry.assert_awaited_once_with(
-        cover._command_enum, CMD_UP, device_id=cover._command_device_id
+        cover._command_enum,
+        CMD_UP,
+        device_id=cover._command_device_id,
+        move_resends=cover._move_resends,
+        move_resend_delay=cover._move_resend_delay,
     )
 
 
@@ -181,8 +192,79 @@ async def test_async_close_cover_sends_down_via_control_blind_with_retry(
     await cover.async_close_cover()
 
     api.control_blind_with_retry.assert_awaited_once_with(
-        cover._command_enum, CMD_DOWN, device_id=cover._command_device_id
+        cover._command_enum,
+        CMD_DOWN,
+        device_id=cover._command_device_id,
+        move_resends=cover._move_resends,
+        move_resend_delay=cover._move_resend_delay,
     )
+
+
+async def test_init_defaults_resend_counts_to_the_global_constants(
+    hass: HomeAssistant,
+) -> None:
+    """A blind with no CONF_MOVE_RESENDS/CONF_STOP_RESENDS of its own (every
+    blind paired before this feature existed) must fall back to the global
+    MOVE_COMMAND_EXTRA_RESENDS/STOP_COMMAND_EXTRA_RESENDS (const.py) -
+    mirrors _travel_time_open's/_travel_time_close's own DEFAULT_TRAVEL_
+    TIME_SECONDS fallback for the same reason, just above these two in
+    __init__.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+
+    assert cover._move_resends == MOVE_COMMAND_EXTRA_RESENDS
+    assert cover._stop_resends == STOP_COMMAND_EXTRA_RESENDS
+
+
+async def test_init_reads_per_blind_resend_overrides_from_subentry_data(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors test_init_defaults_resend_counts_to_the_global_constants
+    above, for a blind that *has* set its own CONF_MOVE_RESENDS/CONF_STOP_
+    RESENDS (config_flow.py's edit step) - these must override the global
+    constants, independent of each other.
+    """
+    api = MagicMock()
+    cover = _build_cover(
+        hass, api, device_data={CONF_MOVE_RESENDS: 0, CONF_STOP_RESENDS: 5}
+    )
+
+    assert cover._move_resends == 0
+    assert cover._stop_resends == 5
+
+
+async def test_init_defaults_resend_delays_to_the_global_constants(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors test_init_defaults_resend_counts_to_the_global_constants
+    above, for CONF_MOVE_RESEND_DELAY/CONF_STOP_RESEND_DELAY instead: a
+    blind with neither of its own falls back to the global MOVE_COMMAND_
+    RESEND_DELAY_SECONDS/STOP_COMMAND_RESEND_DELAY_SECONDS (const.py).
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+
+    assert cover._move_resend_delay == MOVE_COMMAND_RESEND_DELAY_SECONDS
+    assert cover._stop_resend_delay == STOP_COMMAND_RESEND_DELAY_SECONDS
+
+
+async def test_init_reads_per_blind_resend_delay_overrides_from_subentry_data(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors test_init_reads_per_blind_resend_overrides_from_subentry_data
+    above, for CONF_MOVE_RESEND_DELAY/CONF_STOP_RESEND_DELAY instead -
+    these must override the global constants, independent of each other.
+    """
+    api = MagicMock()
+    cover = _build_cover(
+        hass,
+        api,
+        device_data={CONF_MOVE_RESEND_DELAY: 0.0, CONF_STOP_RESEND_DELAY: 1.5},
+    )
+
+    assert cover._move_resend_delay == 0.0
+    assert cover._stop_resend_delay == 1.5
 
 
 async def test_async_open_cover_cancels_a_pending_move_first(
@@ -199,7 +281,7 @@ async def test_async_open_cover_cancels_a_pending_move_first(
     """
     call_order: list[str] = []
 
-    def _record_cancel(_device_id: str) -> None:
+    def _record_cancel(_device_id: str, _device_enum: str) -> None:
         call_order.append("cancel")
 
     async def _record_retry(*_args: object, **_kwargs: object) -> bool:
@@ -214,7 +296,9 @@ async def test_async_open_cover_cancels_a_pending_move_first(
 
     await cover.async_open_cover()
 
-    api.cancel_pending_move.assert_called_once_with(cover._command_device_id)
+    api.cancel_pending_move.assert_called_once_with(
+        cover._command_device_id, cover._command_enum
+    )
     assert call_order == ["cancel", "open"]
 
 
@@ -224,7 +308,7 @@ async def test_async_close_cover_cancels_a_pending_move_first(
     """Mirrors test_async_open_cover_cancels_a_pending_move_first."""
     call_order: list[str] = []
 
-    def _record_cancel(_device_id: str) -> None:
+    def _record_cancel(_device_id: str, _device_enum: str) -> None:
         call_order.append("cancel")
 
     async def _record_retry(*_args: object, **_kwargs: object) -> bool:
@@ -239,7 +323,9 @@ async def test_async_close_cover_cancels_a_pending_move_first(
 
     await cover.async_close_cover()
 
-    api.cancel_pending_move.assert_called_once_with(cover._command_device_id)
+    api.cancel_pending_move.assert_called_once_with(
+        cover._command_device_id, cover._command_enum
+    )
     assert call_order == ["cancel", "close"]
 
 
@@ -605,7 +691,11 @@ async def test_async_close_cover_skips_reset_for_redundant_resend(
     assert cover._move_start_time == 1234.5
     assert cover._move_start_position == 73
     api.control_blind_with_retry.assert_awaited_once_with(
-        cover._command_enum, CMD_DOWN, device_id=cover._command_device_id
+        cover._command_enum,
+        CMD_DOWN,
+        device_id=cover._command_device_id,
+        move_resends=cover._move_resends,
+        move_resend_delay=cover._move_resend_delay,
     )
 
 
@@ -633,7 +723,11 @@ async def test_async_open_cover_skips_reset_for_redundant_resend(
     assert cover._move_start_time == 1234.5
     assert cover._move_start_position == 27
     api.control_blind_with_retry.assert_awaited_once_with(
-        cover._command_enum, CMD_UP, device_id=cover._command_device_id
+        cover._command_enum,
+        CMD_UP,
+        device_id=cover._command_device_id,
+        move_resends=cover._move_resends,
+        move_resend_delay=cover._move_resend_delay,
     )
 
 
@@ -1093,7 +1187,11 @@ async def test_async_stop_cover_sends_stop_via_control_blind_stop(
     await cover.async_stop_cover()
 
     api.control_blind_stop.assert_awaited_once_with(
-        cover._command_enum, device_id=cover._command_device_id, acked_at_out=ANY
+        cover._command_enum,
+        device_id=cover._command_device_id,
+        acked_at_out=ANY,
+        stop_resends=cover._stop_resends,
+        stop_resend_delay=cover._stop_resend_delay,
     )
     api.control_blind.assert_not_awaited()
 
@@ -1111,7 +1209,7 @@ async def test_async_stop_cover_cancels_a_pending_move_for_this_device_first(
     """
     call_order: list[str] = []
 
-    def _record_cancel(_device_id: str) -> None:
+    def _record_cancel(_device_id: str, _device_enum: str) -> None:
         call_order.append("cancel")
 
     async def _record_stop(*_args: object, **_kwargs: object) -> StopOutcome:
@@ -1125,7 +1223,9 @@ async def test_async_stop_cover_cancels_a_pending_move_for_this_device_first(
 
     await cover.async_stop_cover()
 
-    api.cancel_pending_move.assert_called_once_with(cover._command_device_id)
+    api.cancel_pending_move.assert_called_once_with(
+        cover._command_device_id, cover._command_enum
+    )
     assert call_order == ["cancel", "stop"]
 
 
@@ -1378,6 +1478,7 @@ async def test_async_stop_cover_reports_the_move_start_as_previous_position(
     assert cover._attr_current_cover_position == 83
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
+        cover._command_enum,
         source=cover._position_update_source,
         direction="closing",
         previous_position=100,
@@ -1416,6 +1517,7 @@ async def test_async_stop_cover_reports_opening_as_the_executed_direction(
 
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
+        cover._command_enum,
         source=cover._position_update_source,
         direction="opening",
         previous_position=50,
@@ -1445,6 +1547,7 @@ async def test_async_stop_cover_falls_back_to_stop_label_when_idle(
 
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
+        cover._command_enum,
         source=cover._position_update_source,
         direction="stop",
         previous_position=50,
@@ -2059,13 +2162,18 @@ async def test_position_loop_stops_at_a_partial_target(
     # move-retry loop first - see cancel_pending_move()'s own docstring and
     # test_async_stop_cover_cancels_a_pending_move_for_this_device_first
     # above for the collision this prevents.
-    api.cancel_pending_move.assert_called_once_with(cover._command_device_id)
+    api.cancel_pending_move.assert_called_once_with(
+        cover._command_device_id, cover._command_enum
+    )
     # control_blind_stop() is what now waits for the move's own open/close
     # transmission to be clear of the transmitter before writing - see its
     # own docstring and test_api.py - so this loop only needs to call it,
     # not wait separately itself.
     api.control_blind_stop.assert_awaited_once_with(
-        cover._command_enum, device_id=cover._command_device_id
+        cover._command_enum,
+        device_id=cover._command_device_id,
+        stop_resends=cover._stop_resends,
+        stop_resend_delay=cover._stop_resend_delay,
     )
     assert cover._target_position is None
     # Regression guard: before this fix, the loop never cleared this,
@@ -2727,9 +2835,14 @@ async def test_position_loop_widens_the_stop_lead_when_the_move_lock_is_busy(
 
     await cover._async_position_update_loop()
 
-    api.cancel_pending_move.assert_called_once_with(cover._command_device_id)
+    api.cancel_pending_move.assert_called_once_with(
+        cover._command_device_id, cover._command_enum
+    )
     api.control_blind_stop.assert_awaited_once_with(
-        cover._command_enum, device_id=cover._command_device_id
+        cover._command_enum,
+        device_id=cover._command_device_id,
+        stop_resends=cover._stop_resends,
+        stop_resend_delay=cover._stop_resend_delay,
     )
     assert cover._attr_current_cover_position == 20
     assert cover._target_position is None
@@ -2914,6 +3027,7 @@ async def test_position_loop_set_position_endstop_also_confirms_full_travel(
     assert cover._full_travel_resync_direction is None
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
+        cover._command_enum,
         source=cover._position_update_source,
         direction="closing",
         previous_position=100,
@@ -3715,131 +3829,6 @@ async def test_handle_event_respects_invert_direction_for_the_physical_signal(
     assert cover._attr_is_opening is False
 
 
-async def test_handle_event_started_moving_backdates_start_time_when_genuinely_idle(
-    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A genuinely externally-triggered move - the only kind a fresh, idle
-    cover's own _handle_event() can be reporting (see _apply_decoded_
-    event()'s own docstring on genuinely_idle) - must have its own
-    _move_start_time backdated by EXTERNAL_MOVE_START_LATENCY_SECONDS, not
-    left at the plain "now" an HA-issued command's own confirming echo
-    keeps, and self._move_start_backdated set alongside it so
-    _update_position() knows to ramp that backdating in - see its own
-    regression test further down this file.
-    """
-    clock = _FakeClock(1_000.0)
-    monkeypatch.setattr(time, "monotonic", clock)
-    api = MagicMock()
-    cover = _build_cover(hass, api)
-    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
-    cover._attr_current_cover_position = 30
-
-    cover._handle_event(EVENT_STARTED_MOVING_UP)
-
-    assert cover._move_start_time == clock() - EXTERNAL_MOVE_START_LATENCY_SECONDS
-    assert cover._move_start_backdated is True
-
-
-async def test_handle_event_started_moving_backdates_start_time_in_either_direction(
-    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Mirrors the test above for EVENT_STARTED_MOVING_DOWN: the offset must
-    apply the same way from either direction, since this branch runs the
-    identical code path for both, with nothing direction-specific in it.
-    """
-    clock = _FakeClock(1_000.0)
-    monkeypatch.setattr(time, "monotonic", clock)
-    api = MagicMock()
-    cover = _build_cover(hass, api)
-    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
-    cover._attr_current_cover_position = 70
-
-    cover._handle_event(EVENT_STARTED_MOVING_DOWN)
-
-    assert cover._move_start_time == clock() - EXTERNAL_MOVE_START_LATENCY_SECONDS
-    assert cover._move_start_backdated is True
-
-
-async def test_handle_event_started_moving_does_not_backdate_an_in_flight_command(
-    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The offset above must never apply to a Home Assistant-issued move:
-    genuinely_idle is False as soon as a command of ours is in flight (see
-    that flag's own comment) - exactly the case this guards against.
-    self._move_start_backdated must stay False here too, so
-    _update_position() never ramps a backdating that was never applied.
-    """
-    clock = _FakeClock(1_000.0)
-    monkeypatch.setattr(time, "monotonic", clock)
-    api = MagicMock()
-    cover = _build_cover(hass, api)
-    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
-    cover._attr_current_cover_position = 30
-    cover._command_in_flight = True
-
-    cover._handle_event(EVENT_STARTED_MOVING_UP)
-
-    assert cover._move_start_time == clock()
-    assert cover._move_start_backdated is False
-
-
-async def test_update_position_ramps_backdated_latency_instead_of_crediting_it_at_once(
-    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Regression for a real-world report: crediting EXTERNAL_MOVE_START_
-    LATENCY_SECONDS in full the instant a genuinely externally-triggered
-    move is detected (see that constant's own comment in const.py) made
-    _update_position() report a position that had already jumped away
-    from this move's true starting position before any real time had
-    actually passed - confirmed directly: a remote press to close a fully
-    open cover never showed 100% again - and, worse, left a cover stopped
-    again moments later on a position inflated by roughly that same fixed
-    amount. self._move_start_backdated (set by the STARTED_MOVING branch
-    above, alongside the backdating itself - see the three tests above)
-    now has _update_position() ramp that backdating in over the real
-    EXTERNAL_MOVE_START_LATENCY_SECONDS seconds it claims to cover,
-    instead of applying it in full on this move's very first tick.
-    """
-    clock = _FakeClock(1_000.0)
-    monkeypatch.setattr(time, "monotonic", clock)
-    api = MagicMock()
-    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
-    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
-    cover._attr_current_cover_position = 100
-
-    cover._handle_event(EVENT_STARTED_MOVING_DOWN)
-    assert cover._move_start_time == 1_000.0 - EXTERNAL_MOVE_START_LATENCY_SECONDS
-    assert cover._move_start_backdated is True
-
-    # No real time has passed yet - unlike the unramped calculation, which
-    # would already report a 2.5% drop here (EXTERNAL_MOVE_START_LATENCY_
-    # SECONDS's own 0.5s, as a fraction of this 20s travel time), this
-    # move's reported position must still be exactly where it started.
-    cover._update_position()
-    assert cover._attr_current_cover_position == 100
-
-    # Exactly EXTERNAL_MOVE_START_LATENCY_SECONDS of real time later, the
-    # ramp has fully caught up: this must match what the plain, unramped
-    # elapsed-time calculation always gave at this same real clock value,
-    # with no discontinuity either side of this boundary.
-    clock.advance(EXTERNAL_MOVE_START_LATENCY_SECONDS)
-    cover._update_position()
-    assert cover._attr_current_cover_position == 95
-
-    # Well past the ramp, a long move converges on exactly the same final
-    # position the unramped calculation always gave - EXTERNAL_MOVE_START_
-    # LATENCY_SECONDS's own original purpose (correct 100%/0% at a far
-    # endstop despite the decode delay) stays fixed by this. 44, not the
-    # clean-arithmetic 45: (11.0/20.0)*100 is not exactly 55.0 in IEEE-754
-    # (lands a few ULPs past it), so 100 minus that lands a few ULPs short
-    # of 45, and int() truncates it down to 44 - the same unramped
-    # calculation the comment above describes, floating-point noise
-    # included.
-    clock.advance(10.0)
-    cover._update_position()
-    assert cover._attr_current_cover_position == 44
-
-
 async def test_handle_event_stopped_freezes_the_estimated_position(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3914,6 +3903,7 @@ async def test_handle_event_stopped_uses_the_move_start_position_as_previous(
     assert cover._attr_current_cover_position == 83
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
+        cover._command_enum,
         source=cover._position_update_source,
         direction="closing",
         previous_position=100,
@@ -3962,6 +3952,7 @@ async def test_handle_event_stopped_reports_the_direction_that_was_executing(
 
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
+        cover._command_enum,
         source=cover._position_update_source,
         direction="closing",
         previous_position=50,
@@ -3994,6 +3985,7 @@ async def test_handle_event_stopped_reports_opening_as_the_executed_direction(
 
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
+        cover._command_enum,
         source=cover._position_update_source,
         direction="opening",
         previous_position=50,
@@ -4023,6 +4015,7 @@ async def test_handle_event_stopped_falls_back_to_stop_label_when_idle(
 
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
+        cover._command_enum,
         source=cover._position_update_source,
         direction="stop",
         previous_position=50,
@@ -4111,7 +4104,9 @@ async def test_handle_event_stopped_cancels_any_pending_move_for_this_device(
 
     cover._handle_event(EVENT_STOPPED)
 
-    api.cancel_pending_move.assert_called_once_with(cover._command_device_id)
+    api.cancel_pending_move.assert_called_once_with(
+        cover._command_device_id, cover._command_enum
+    )
 
 
 async def test_handle_event_stopped_snaps_a_near_zero_targetless_close_to_zero(
@@ -4332,6 +4327,7 @@ async def test_handle_event_stopped_while_guessed_falls_back_to_unknown(
     cover._persist_last_confirmed_position.assert_not_called()
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
+        cover._command_enum,
         source=cover._position_update_source,
         direction="stop",
         previous_position=42,
@@ -4555,12 +4551,7 @@ async def test_handle_secondary_activity_full_remote_press_never_shows_unknown(
     clock.advance(10.0)  # halfway through the 20s close travel time
     cover._handle_secondary_activity(EVENT_STOPPED)
 
-    # 47, not 48: true elapsed time since the backdated start is 10.0 +
-    # EXTERNAL_MOVE_START_LATENCY_SECONDS = 10.5s of this 20s close, i.e.
-    # exactly 52.5% travelled, landing on 47.5 before _update_position()'s
-    # plain int() truncation (not round-half-up or round-half-to-even)
-    # brings it down to 47.
-    assert cover._attr_current_cover_position == 47
+    assert cover._attr_current_cover_position == 50
     assert cover._attr_current_cover_position is not None
     assert cover._attr_is_closing is False
     assert cover._attr_is_opening is False
@@ -4585,13 +4576,10 @@ async def test_handle_secondary_activity_repeated_moving_up_does_not_rebase_the_
     async_open_cover()/async_close_cover() already skip for their own
     redundant resends - everything else (direction, confirmed-direction,
     diagnostics) still updates exactly as before, unaffected by this fix.
-    The very first frame still gets EXTERNAL_MOVE_START_LATENCY_SECONDS
-    backdated into its own baseline, exactly like any other genuinely
-    externally-triggered move start (a separate, later fix - see that
-    constant's own comment in const.py); none of the seven repeats that
-    follow ever shift it any further, and the final stop position below
-    is computed from that one, once-backdated baseline over the full,
-    real 7.0s elapsed since the first frame actually arrived.
+    None of the seven repeats shift the first frame's own baseline any
+    further, and the final stop position below is computed from that
+    one baseline over the full, real 7.0s elapsed since the first frame
+    actually arrived.
     """
     clock = _FakeClock(1_000.0)
     monkeypatch.setattr(time, "monotonic", clock)
@@ -4604,7 +4592,7 @@ async def test_handle_secondary_activity_repeated_moving_up_does_not_rebase_the_
 
     cover._handle_secondary_activity(EVENT_STARTED_MOVING_UP)
     assert cover._attr_is_opening is True
-    assert cover._move_start_time == 1_000.0 - EXTERNAL_MOVE_START_LATENCY_SECONDS
+    assert cover._move_start_time == 1_000.0
     assert cover._move_start_position == 50
     # Stand-in for the live task _has_live_tracking_in_direction() checks
     # for - see its own unit tests further up this file.
@@ -4616,18 +4604,17 @@ async def test_handle_secondary_activity_repeated_moving_up_does_not_rebase_the_
     for _ in range(7):
         clock.advance(0.12)
         cover._handle_secondary_activity(EVENT_STARTED_MOVING_UP)
-        assert cover._move_start_time == 1_000.0 - EXTERNAL_MOVE_START_LATENCY_SECONDS
+        assert cover._move_start_time == 1_000.0
         assert cover._move_start_position == 50
     cover._start_position_tracking.assert_called_once_with()
 
     clock.advance(7.0 - 7 * 0.12)
     cover._handle_secondary_activity(EVENT_STOPPED)
 
-    # 87: the once-backdated baseline's own elapsed time is the full real
-    # 7.0s above plus EXTERNAL_MOVE_START_LATENCY_SECONDS, i.e. 7.5s of
-    # this 20s open travel - 37.5%, added to the move's own starting 50 -
-    # truncated down from 87.5 by int(), not rounded up to 88.
-    assert cover._attr_current_cover_position == 87
+    # 85: the first frame's own baseline's elapsed time is the full real
+    # 7.0s above, i.e. 35% of this 20s open travel, added to the move's
+    # own starting 50.
+    assert cover._attr_current_cover_position == 85
 
 
 async def test_handle_secondary_activity_confirms_same_direction_guess_unrebased(
@@ -4816,6 +4803,7 @@ async def test_handle_secondary_activity_toggles_from_opening_to_a_guessed_close
     cover._persist_last_confirmed_position.assert_not_called()
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
+        cover._command_enum,
         source=cover._position_update_source,
         direction="closing",
         previous_position=42,
@@ -5154,7 +5142,11 @@ async def test_set_cover_position_above_current_opens_toward_the_target(
     assert cover._target_position == 80
     assert cover._attr_is_opening is True
     api.control_blind_with_retry.assert_awaited_once_with(
-        cover._command_enum, CMD_UP, device_id=cover._command_device_id
+        cover._command_enum,
+        CMD_UP,
+        device_id=cover._command_device_id,
+        move_resends=cover._move_resends,
+        move_resend_delay=cover._move_resend_delay,
     )
 
 
@@ -5172,7 +5164,11 @@ async def test_set_cover_position_below_current_closes_toward_the_target(
     assert cover._target_position == 30
     assert cover._attr_is_closing is True
     api.control_blind_with_retry.assert_awaited_once_with(
-        cover._command_enum, CMD_DOWN, device_id=cover._command_device_id
+        cover._command_enum,
+        CMD_DOWN,
+        device_id=cover._command_device_id,
+        move_resends=cover._move_resends,
+        move_resend_delay=cover._move_resend_delay,
     )
 
 
@@ -5190,7 +5186,11 @@ async def test_set_cover_position_equal_to_current_while_moving_stops_instead(
     await cover.async_set_cover_position(**{ATTR_POSITION: 50})
 
     api.control_blind_stop.assert_awaited_once_with(
-        cover._command_enum, device_id=cover._command_device_id, acked_at_out=ANY
+        cover._command_enum,
+        device_id=cover._command_device_id,
+        acked_at_out=ANY,
+        stop_resends=cover._stop_resends,
+        stop_resend_delay=cover._stop_resend_delay,
     )
 
 
@@ -6252,8 +6252,8 @@ async def test_will_remove_from_hass_cancels_this_devices_in_flight_move(
     api = MagicMock()
     cover = _build_cover(hass, api)
     call_order: list[str] = []
-    api.cancel_pending_move.side_effect = lambda _device_id: call_order.append(
-        "cancel_pending_move"
+    api.cancel_pending_move.side_effect = lambda _device_id, _device_enum: (
+        call_order.append("cancel_pending_move")
     )
     cover._async_shutdown_position_tracking = AsyncMock(  # type: ignore[method-assign]
         side_effect=lambda _reason: call_order.append(
@@ -6263,5 +6263,5 @@ async def test_will_remove_from_hass_cancels_this_devices_in_flight_move(
 
     await cover.async_will_remove_from_hass()
 
-    api.cancel_pending_move.assert_called_once_with("ABCDEF")
+    api.cancel_pending_move.assert_called_once_with("ABCDEF", "10")
     assert call_order == ["cancel_pending_move", "_async_shutdown_position_tracking"]
