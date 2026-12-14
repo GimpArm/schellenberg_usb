@@ -1,4 +1,10 @@
-"""The Schellenberg USB Stick integration."""
+"""The Schellenberg USB Stick integration.
+
+Imports `probatio` directly instead of `voluptuous` for schema validation -
+see this file's own import comment below for why. `config_flow.py`,
+`options_flow.py`, and `options_flow_calibration.py` do the same, for the
+same reason.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +12,28 @@ import logging
 from types import MappingProxyType
 from typing import Any
 
-import voluptuous as vol
+# Home Assistant Core replaced voluptuous with its own "probatio" validation
+# engine in Core 2026.9, aliasing the `voluptuous` import to it in
+# sys.modules at runtime so `import voluptuous as vol` kept working
+# unmodified - but mypy cannot see that runtime alias, so it still resolved
+# `vol.Schema` to the real (now-unused) voluptuous.schema_builder.Schema, an
+# unrelated type from the probatio.schema.Schema Home Assistant's own typed
+# APIs (FlowHandler.async_show_form, ServiceRegistry.async_register) have
+# declared since that same release - hence the `[[tool.mypy.overrides]]
+# module = "voluptuous.*"` suppression this migration removes from
+# pyproject.toml. Importing probatio directly, as Home Assistant Core
+# itself now does, removes both the mismatch and the suppression it
+# needed: every symbol used across these four files (Schema, Required,
+# Optional, In, Invalid, Marker, ALLOW_EXTRA) exists in probatio under the
+# same name with the same behavior. probatio is deliberately NOT listed as
+# its own manifest.json requirement - hassfest rejects that outright
+# ("is a dependency of Home Assistant itself and must not be listed in the
+# manifest of a custom integration"), since Home Assistant bundles it
+# itself from Core 2026.9 onward. That is why hacs.json's own declared
+# minimum Home Assistant version was raised to 2026.9.0 alongside this
+# migration: on any older Core, probatio would not exist as an installed
+# package at all, and this import would fail outright.
+import probatio
 from homeassistant.config_entries import ConfigSubentry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
@@ -83,48 +110,48 @@ def _async_backfill_blind_ids(
     return changed
 
 
-CONFIG_SCHEMA = vol.Schema(
+CONFIG_SCHEMA = probatio.Schema(
     {DOMAIN: cv.config_entry_only_config_schema(DOMAIN)},
-    extra=vol.ALLOW_EXTRA,
+    extra=probatio.ALLOW_EXTRA,
 )
 
 
 def _validate_device_id(value: str) -> str:
     """Normalize `value` to uppercase hex and reject anything else.
 
-    Used as a voluptuous validator for the `test_command` service's
-    device-ID field; raises `vol.Invalid` for anything that is not
+    Used as a probatio validator for the `test_command` service's
+    device-ID field; raises `probatio.Invalid` for anything that is not
     exactly six hexadecimal characters.
     """
     normalized = cv.string(value).strip().upper()
     if len(normalized) != 6 or any(
         character not in "0123456789ABCDEF" for character in normalized
     ):
-        raise vol.Invalid("device ID must be six hexadecimal characters")
+        raise probatio.Invalid("device ID must be six hexadecimal characters")
     return normalized
 
 
 def _validate_device_enum(value: str) -> str:
     """Normalize `value` to uppercase hex and reject anything else.
 
-    Used as a voluptuous validator for the `test_command` service's
-    enum field; raises `vol.Invalid` for anything that is not exactly
+    Used as a probatio validator for the `test_command` service's
+    enum field; raises `probatio.Invalid` for anything that is not exactly
     two hexadecimal characters.
     """
     normalized = cv.string(value).strip().upper()
     if len(normalized) != 2 or any(
         character not in "0123456789ABCDEF" for character in normalized
     ):
-        raise vol.Invalid("enum must be two hexadecimal characters")
+        raise probatio.Invalid("enum must be two hexadecimal characters")
     return normalized
 
 
-TEST_COMMAND_SCHEMA = vol.Schema(
+TEST_COMMAND_SCHEMA = probatio.Schema(
     {
-        vol.Required(CONF_DEVICE_ID): _validate_device_id,
-        vol.Required(CONF_ENUM): _validate_device_enum,
-        vol.Required(CONF_COMMAND): vol.In({"open", "close", "stop"}),
-        vol.Optional(CONF_CONFIG_ENTRY_ID): cv.string,
+        probatio.Required(CONF_DEVICE_ID): _validate_device_id,
+        probatio.Required(CONF_ENUM): _validate_device_enum,
+        probatio.Required(CONF_COMMAND): probatio.In({"open", "close", "stop"}),
+        probatio.Optional(CONF_CONFIG_ENTRY_ID): cv.string,
     }
 )
 

@@ -155,8 +155,10 @@ def _blind_diagnostics(
         "last_secondary_frame": api.get_last_secondary_frame(
             resolved["secondary_status_identities"]
         ),
-        "last_position_update": api.get_last_position_update(command_device_id),
+        "last_position_update": api.get_last_position_update(
+            command_device_id, resolved["command_enum"]
+        ),
         "last_manual_position_sync": api.get_last_manual_position_sync(
-            command_device_id
+            command_device_id, resolved["command_enum"]
         ),
     }

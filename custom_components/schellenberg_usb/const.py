@@ -116,15 +116,20 @@ CMD_TRANSMIT = "ss"  # Schellenberg transmit prefix for device commands
 SIGNAL_DEVICE_EVENT = f"{DOMAIN}_device_event"
 # Broadcast for every incoming "ss" frame while a status-frame capture
 # window is open (calibration, remote-status discovery, teach_motor),
-# regardless of which device_id the frame itself carries. The capture
-# window exists precisely because the device being calibrated/taught may
-# not yet have a confirmed status identity, and that status identity can
-# differ from the command/pairing identity learned during pairing (see
-# README.md's "Advanced protocol notes"). SIGNAL_DEVICE_EVENT above is
-# keyed to one specific device_id and therefore never fires for such a
-# device; this capture-wide signal is the fallback that lets
-# options_flow_calibration.py's movement-wait listeners still see the
-# device's real status frames during that single active capture window.
+# regardless of which (device_id, enum) identity the frame itself
+# carries. The capture window exists precisely because the device being
+# calibrated/taught may not yet have a confirmed status identity, and
+# that status identity can differ from the command/pairing identity
+# learned during pairing (see README.md's "Advanced protocol notes").
+# SIGNAL_DEVICE_EVENT above is keyed to one specific identity and
+# therefore never fires for such a device; this capture-wide signal is
+# the fallback that lets options_flow_calibration.py's movement-wait
+# listeners still see the device's real status frames during that
+# single active capture window. Carries both device_id and enum (not
+# device_id alone) so a listener can exclude another, already-paired
+# blind's own confirmed identity without also excluding this blind's
+# own frames merely because a multi-channel remote's shared sender ID
+# equals that other blind's device_id on a different channel.
 SIGNAL_DEVICE_EVENT_CAPTURE = f"{DOMAIN}_device_event_capture"
 SIGNAL_STICK_STATUS_UPDATED = f"{DOMAIN}_stick_status_updated"
 SIGNAL_CALIBRATION_COMPLETED = f"{DOMAIN}_calibration_completed"
@@ -199,6 +204,16 @@ MAX_STOP_LEAD_PERCENT = 50.0
 # every other blind in the same batch is queued behind.
 STOP_COMMAND_EXTRA_RESENDS = 2
 
+# Storage key for a per-blind override of STOP_COMMAND_EXTRA_RESENDS above,
+# read by cover.py from that blind's own subentry.data the same way it
+# already reads CONF_OPEN_TIME/CONF_CLOSE_TIME, and passed from there into
+# api.py's control_blind_stop()/_send_stop_resends_and_cleanup() instead of
+# those functions reading the global constant directly. Absent entirely for
+# any blind that has never set its own value, in which case cover.py falls
+# back to STOP_COMMAND_EXTRA_RESENDS itself - see config_flow.py's edit-form
+# default for the same fallback on the form side.
+CONF_STOP_RESENDS = "stop_extra_resends"
+
 # How long control_blind_stop() waits after its primary, acked stop before
 # firing each of the extra resends above, so they do not immediately
 # follow the first frame into what may be the same brief interference
@@ -211,6 +226,14 @@ STOP_COMMAND_EXTRA_RESENDS = 2
 # out), a known, explicit trade-off against the benefit of giving a real
 # confirmation echo more time to arrive first.
 STOP_COMMAND_RESEND_DELAY_SECONDS = 0.9
+
+# Storage key for a per-blind override of STOP_COMMAND_RESEND_DELAY_SECONDS
+# above, read and threaded through exactly like CONF_STOP_RESENDS above -
+# see that constant's own comment for the full mechanism. Absent for any
+# blind that has never set its own value, in which case cover.py falls
+# back to STOP_COMMAND_RESEND_DELAY_SECONDS itself, same as the resend
+# count does for its own global constant.
+CONF_STOP_RESEND_DELAY = "stop_resend_delay_seconds"
 
 # Total time _async_position_update_loop()'s auto-stop-at-target branch
 # keeps retrying control_blind_stop() for one target-reached episode
@@ -307,6 +330,11 @@ POSITION_UPDATE_LOOP_TIMEOUT_SECONDS = 120.0
 # cover, the more frequent, better-evidenced risk of the two.
 MOVE_COMMAND_EXTRA_RESENDS = 2
 
+# Storage key for a per-blind override of MOVE_COMMAND_EXTRA_RESENDS above -
+# mirrors CONF_STOP_RESENDS's own comment just above STOP_COMMAND_EXTRA_
+# RESENDS, for the move side instead of the stop side.
+CONF_MOVE_RESENDS = "move_extra_resends"
+
 # How long control_blind_with_retry() waits after its primary, acked move
 # write before firing each of the extra resends above - see
 # STOP_COMMAND_RESEND_DELAY_SECONDS's own comment for why this is not
@@ -318,6 +346,11 @@ MOVE_COMMAND_EXTRA_RESENDS = 2
 # racing this resend - widens proportionally with this delay, same
 # trade-off as the stop side, accepted here the same way.
 MOVE_COMMAND_RESEND_DELAY_SECONDS = 0.9
+
+# Storage key for a per-blind override of MOVE_COMMAND_RESEND_DELAY_SECONDS
+# above - mirrors CONF_STOP_RESEND_DELAY's own comment just above STOP_
+# COMMAND_RESEND_DELAY_SECONDS, for the move side instead of the stop side.
+CONF_MOVE_RESEND_DELAY = "move_resend_delay_seconds"
 
 # How close cover.py's own elapsed-time position estimate must already be
 # to the edge it was heading toward (0 for closing, 100 for opening) for a
@@ -372,61 +405,6 @@ MOVE_COMMAND_RESEND_DELAY_SECONDS = 0.9
 # close to, but short of, full travel - stays rare enough not to matter in
 # practice.
 NEAR_END_STOP_SNAP_TOLERANCE_PERCENT = 5
-
-# How much to backdate self._move_start_time when _apply_decoded_event()'s
-# STARTED_MOVING branch is confirming a genuinely externally-triggered
-# move (its own genuinely_idle check - see that branch's own comment).
-# An open/close issued through this integration sets that timestamp
-# synchronously at command-send time, but a move triggered by a physical
-# remote, wall switch, or electric strap winder only reaches that branch
-# once its wireless echo has been decoded - systematically later than the
-# blind actually started moving, observed directly as a ~1.6s gap between
-# an electric strap winder button press and the dashboard position updating.
-# Uncompensated, a brief tap just before the opposite endstop could then
-# have this module's own elapsed-time estimate (and NEAR_END_STOP_SNAP_
-# TOLERANCE_PERCENT's own snap check above) both undercount how far the
-# blind actually travelled, converging on 96-99% instead of the true
-# endstop it had actually reached, exactly as reported. A single value
-# shared by every device: getting a genuinely per-device number would
-# require an independent, physical ground-truth measurement no part of
-# this module can take on its own, so one measured-as-well-as-possible
-# number has to serve every installation instead. Credited in full the
-# instant this branch runs,
-# rather than ramped in over the real time it claims to cover, this same
-# backdating also produced a second, newly reported symptom: an instant
-# jump away from this move's true starting position on every single
-# externally-triggered move, not only one ending near an endstop, and a
-# position overshot by roughly this fraction of the move's own travel
-# time whenever it was stopped again only moments later.
-# _update_position()'s own ramp (see its docstring) is what actually
-# fixes that - this constant still names the one number that ramp (and
-# the snap check above) both build on.
-#
-# A later real-world report found this value measurably too large for
-# one specific installation, in the opposite direction from the report
-# above: an externally-triggered move stopped (by eye) at a displayed
-# percentage landed consistently short of that percentage in reality -
-# confirmed on both that installation's remote control and its electric
-# strap winder, and directly against a Home-Assistant-issued stop to the
-# identical target on the same blind moments later. Measured concretely
-# on a ~200cm-drop, ~21.9s-close blind: a stop at a displayed 75% landed
-# roughly 10cm - about 5% of this blind's own full travel, ~1.1s of its
-# own close time - short of a dashboard-issued stop to that same 75%,
-# meaning this value had been crediting about 1.1s more than the real
-# decode delay it exists to correct for - the original ~1.6s figure
-# above was a rough, direct read of the full button-press-to-dashboard-
-# update gap; this is a narrower, physically-measured read of what that
-# backdating itself actually needs to cover, and takes precedence over
-# it. Recomputed from that measurement (1.6s less the ~1.1s this report
-# found it crediting in excess): 0.5s - grounded in a real measurement
-# rather than picked arbitrarily, and intended to correct both reports
-# at once rather than trade one for the other, since exactly matching
-# the true delay is what makes this move's own elapsed-time estimate
-# track its real position in the first place, neither over- nor
-# undershooting either endstop. Still just one more single-installation
-# measurement, though, same as the original ~1.6s figure was - not a
-# guarantee this is exactly right for every installation either.
-EXTERNAL_MOVE_START_LATENCY_SECONDS = 0.5
 
 # Device verification
 VERIFY_TIMEOUT = 5  # seconds to wait for verification response
@@ -513,9 +491,9 @@ CONF_INITIAL_POSITION = "initial_position"
 # integration itself genuinely confirmed - a real RF-confirmed stop, a
 # full-travel endstop estimate, or a completed calibration - independent
 # of Home Assistant's own restore_state (see async_added_to_hass()'s own
-# fallback chain in cover.py). Added after a Home Assistant Core
+# fallback chain in cover.py). Added after a brief Home Assistant Core
 # restore_state regression made async_get_last_state() unreliable across
-# a restart on some Core versions - see CHANGELOG.md's v1.6.0 entry.
+# a restart - see CHANGELOG.md's v1.6.0 entry for the corrected timeline.
 # Deliberately never written by a Developer Tools manual position sync
 # (cover.py's _handle_manual_position_sync(), via _record_position_
 # update()'s own durable=False there) - an unverified manual correction

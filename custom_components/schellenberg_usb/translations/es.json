@@ -192,6 +192,10 @@
             "open_time_seconds": "Tiempo de apertura",
             "close_time_seconds": "Tiempo de cierre",
             "invert_direction": "Invertir dirección de apertura/cierre",
+            "move_extra_resends": "Reenvíos adicionales del comando de movimiento",
+            "stop_extra_resends": "Reenvíos adicionales del comando de parada",
+            "move_resend_delay_seconds": "Retraso del reenvío del comando de movimiento",
+            "stop_resend_delay_seconds": "Retraso del reenvío del comando de parada",
             "secondary_status_identities": "Identidades de estado adicionales (opcional)"
           },
           "submit": "Guardar"
@@ -215,6 +219,8 @@
         "invalid_device_id": "El ID del dispositivo debe contener exactamente 6 caracteres hexadecimales.",
         "invalid_device_enum": "El valor enum debe contener exactamente 2 caracteres hexadecimales.",
         "invalid_travel_time": "El tiempo de recorrido debe ser mayor que cero.",
+        "invalid_resend_count": "El número de reenvíos no puede ser negativo.",
+        "invalid_resend_delay": "El retraso entre reenvíos no puede ser negativo.",
         "already_configured": "Este dispositivo ya está configurado.",
         "initial_state_required": "Seleccione si la persiana está actualmente totalmente abierta o totalmente cerrada antes de continuar.",
         "test_direction_required": "Seleccione qué dirección de movimiento de la persiana se debe probar antes de continuar.",

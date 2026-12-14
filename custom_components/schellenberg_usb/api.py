@@ -299,6 +299,7 @@ class _StatusIdentityRegistration:
 
     entity_name: str
     command_device_id: str
+    command_enum: str
     primary: bool
 
 
@@ -414,9 +415,11 @@ class SchellenbergUsbApi:
         self.port = port
         self._transport: asyncio.Transport | None = None
         self._protocol: SchellenbergProtocol | None = None
-        self._registered_devices: dict[
-            str, str
-        ] = {}  # Dict[device_id, device_enum] for registered entities
+        # Set[(command_device_id, command_enum)] for registered entities -
+        # a set of pairs, not a dict keyed by device_id alone, because a
+        # multi-channel remote's single sender ID can legitimately be the
+        # command identity of more than one cover, one per channel/enum.
+        self._registered_devices: set[StatusIdentity] = set()
         # The highest device_enum (as an int) initialize_next_device_enum()
         # has ever handed out on this connection, regardless of whether
         # that pairing attempt went on to register a device above - see
@@ -429,32 +432,37 @@ class SchellenbergUsbApi:
         # Exact status identity -> latest raw frame and diagnostic interpretation.
         self._last_received_messages: dict[StatusIdentity, dict[str, Any]] = {}
         self._last_primary_tracking_messages: dict[StatusIdentity, dict[str, Any]] = {}
-        self._last_position_updates: dict[str, dict[str, Any]] = {}
-        self._last_manual_position_syncs: dict[str, dict[str, Any]] = {}
-        # command_device_id -> time.monotonic() of the most recent real
-        # STOPPED status frame seen for it, regardless of which status
-        # identity actually reported it (resolved through _registered_
-        # entity_keys below, same as the position-tracking path above).
+        self._last_position_updates: dict[StatusIdentity, dict[str, Any]] = {}
+        self._last_manual_position_syncs: dict[StatusIdentity, dict[str, Any]] = {}
+        # (command_device_id, command_enum) -> time.monotonic() of the most
+        # recent real STOPPED status frame seen for it, regardless of which
+        # status identity actually reported it (resolved through
+        # _registered_entity_keys below, same as the position-tracking path
+        # above). Keyed by the full command identity, not command_device_id
+        # alone, since a multi-channel remote's single sender ID can
+        # legitimately be the command identity of more than one cover (see
+        # _registered_devices's own comment above) - command_device_id alone
+        # would let one cover's stop confirmation be read as another's.
         # control_blind_stop()'s own resend loop checks this to skip a
         # resend once independent confirmation the motor already stopped
         # has arrived, rather than always firing every configured resend
         # unconditionally - see that method's own comment for the full
         # reasoning.
-        self._stop_confirmed_at: dict[str, float] = {}
-        # (command_device_id, command) -> time.monotonic() of the most
-        # recent real STARTED_MOVING status frame seen for that exact
-        # device/direction pair, regardless of which status identity
-        # actually reported it - same resolution path as _stop_confirmed_
-        # at just above. Keyed additionally by command (CMD_UP/CMD_DOWN),
-        # unlike the stop side, because a move has two directions and a
-        # Down echo must never be read as confirming an Up resend (or vice
-        # versa). _send_move_resends_and_cleanup()'s own resend loop
-        # checks this to skip its remaining best-effort resends once this
-        # exact move is independently confirmed, mirroring how control_
-        # blind_stop()'s own resend loop uses _stop_confirmed_at - see
-        # that method's own comment for the full reasoning, which applies
-        # here unchanged.
-        self._move_echo_confirmed_at: dict[tuple[str, str], float] = {}
+        self._stop_confirmed_at: dict[StatusIdentity, float] = {}
+        # (command_device_id, command_enum, command) -> time.monotonic() of
+        # the most recent real STARTED_MOVING status frame seen for that
+        # exact device/channel/direction, regardless of which status
+        # identity actually reported it - same resolution path, and the
+        # same command_enum reasoning, as _stop_confirmed_at just above.
+        # Keyed additionally by command (CMD_UP/CMD_DOWN), unlike the stop
+        # side, because a move has two directions and a Down echo must
+        # never be read as confirming an Up resend (or vice versa).
+        # _send_move_resends_and_cleanup()'s own resend loop checks this to
+        # skip its remaining best-effort resends once this exact move is
+        # independently confirmed, mirroring how control_blind_stop()'s own
+        # resend loop uses _stop_confirmed_at - see that method's own
+        # comment for the full reasoning, which applies here unchanged.
+        self._move_echo_confirmed_at: dict[tuple[str, str, str], float] = {}
         # One-shot handoff from a "Pair and calibrate" flow that just
         # finished to the brand-new cover entity it is about to create.
         # That entity doesn't exist yet when calibration completes, so it
@@ -564,73 +572,78 @@ class SchellenbergUsbApi:
         # Which blinds' moves control_blind_with_retry() is currently
         # attempting (write, maybe-retry) - read by cancel_pending_move() so
         # a stop for that same blind can end a stale retry loop instead of
-        # letting it resend after the stop. Tracked per device_id (not a
-        # single scalar) since this hub can have several blinds' own calls
-        # genuinely in flight at once - driving several together is this
-        # integration's whole point (see README's own multi-blind example).
+        # letting it resend after the stop. Tracked per (device_id,
+        # device_enum) identity, not device_id alone, since this hub can
+        # have several blinds' own calls genuinely in flight at once -
+        # driving several together is this integration's whole point (see
+        # README's own multi-blind example) - and a multi-channel remote's
+        # single sender ID can legitimately be the command identity of more
+        # than one of those blinds (see _registered_devices's own comment
+        # above): device_id alone would let a stop for one such blind
+        # cancel or echo-confirm another's still-genuinely-in-flight call.
         #
-        # Each value is the set of this device_id's own currently in-flight
+        # Each value is the set of this identity's own currently in-flight
         # calls' own identity tokens (a fresh object() per
         # control_blind_with_retry() call, minted below) - not a plain
-        # membership set of device_ids, and not just a count either. Two
+        # membership set of identities, and not just a count either. Two
         # genuinely concurrent control_blind_with_retry() calls for the
-        # *same* device_id (not two different blinds, already covered
-        # above - a very fast accidental double press of the same
-        # dashboard button, say, landing before the first call has
-        # returned) must not let whichever one finishes first discard the
-        # device_id entirely in its own `finally` while the other is still
-        # genuinely in flight, or a cancel_pending_move() landing in that
-        # gap would find nothing to cancel and silently no-op for the call
-        # that was still running. A plain count (increment on entry,
-        # decrement in `finally`, only actually clearing the device_id
-        # once it reaches zero) avoids that, but can only say *how many*
-        # calls are in flight, never *which* ones, and cancel_pending_
-        # move() below needs exactly that to snapshot "cancel these
-        # specific calls" rather than "cancel whatever this device_id's
-        # count happens to cover" - see _move_cancel_requested's own
-        # comment below for the narrower case that distinction closes.
+        # *same* (device_id, device_enum) (a very fast accidental double
+        # press of the same dashboard button, say, landing before the first
+        # call has returned) must not let whichever one finishes first
+        # discard the identity entirely in its own `finally` while the
+        # other is still genuinely in flight, or a cancel_pending_move()
+        # landing in that gap would find nothing to cancel and silently
+        # no-op for the call that was still running. A plain count
+        # (increment on entry, decrement in `finally`, only actually
+        # clearing the identity once it reaches zero) avoids that, but can
+        # only say *how many* calls are in flight, never *which* ones, and
+        # cancel_pending_move() below needs exactly that to snapshot
+        # "cancel these specific calls" rather than "cancel whatever this
+        # identity's count happens to cover" - see _move_cancel_requested's
+        # own comment below for the narrower case that distinction closes.
         # Each call adds
         # its own token here on entry and discards (only) that same
         # token - in its own `finally`, or, for a move whose
         # resend_task_spawned ends up True, in that same call's own
         # detached _send_move_resends_and_cleanup() task's `finally`
         # instead (see resend_task_spawned's own comment at its call
-        # site for why that one case defers it) - popping the device_id
+        # site for why that one case defers it) - popping the identity
         # entirely once its set empties, so this dict never holds a
-        # stale, empty entry for a device with nothing genuinely in
-        # flight.
-        self._moves_in_progress: dict[str, set[object]] = {}
-        # Per device_id, the subset of that device's own _moves_in_progress
-        # tokens (above) that cancel_pending_move() had already snapshotted
-        # as "cancel these" at the moment it was called - never a token
-        # added to _moves_in_progress afterwards. Snapshotting the specific
-        # tokens active at cancellation time, rather than flagging the
-        # device_id as a whole, means a call registering its own token
-        # only afterwards is simply not in that snapshot, however long an
+        # stale, empty entry for a device/channel with nothing genuinely
+        # in flight.
+        self._moves_in_progress: dict[StatusIdentity, set[object]] = {}
+        # Per (device_id, device_enum) identity, the subset of that
+        # identity's own _moves_in_progress tokens (above) that
+        # cancel_pending_move() had already snapshotted as "cancel these"
+        # at the moment it was called - never a token added to
+        # _moves_in_progress afterwards. Snapshotting the specific tokens
+        # active at cancellation time, rather than flagging the identity
+        # as a whole, means a call registering its own token only
+        # afterwards is simply not in that snapshot, however long an
         # earlier, genuinely-targeted sibling takes to actually exit - a
-        # brand-new, unrelated call for the same device_id starting in the
+        # brand-new, unrelated call for the same identity starting in the
         # window between two concurrent calls must never see a stale,
-        # still-pending device-wide flag and give up before ever writing,
-        # even though cancel_pending_move() was never asked to cancel it.
+        # still-pending flag and give up before ever writing, even though
+        # cancel_pending_move() was never asked to cancel it.
         # Checked by each call against its own token (peeked, not
-        # discarded - a cancellation is conceptually for the device, not
-        # for one arbitrarily-chosen call among the several it was
-        # snapshotted against), and cleared the same way as
+        # discarded - a cancellation is conceptually for the device/
+        # channel, not for one arbitrarily-chosen call among the several
+        # it was snapshotted against), and cleared the same way as
         # _moves_in_progress above - including that same resend_task_
         # spawned exception to "its own `finally`" - each call discards
-        # only its own token from its own device_id's entry, popping the
-        # device_id entirely once nothing remains for it in either
+        # only its own token from its own identity's entry, popping the
+        # identity entirely once nothing remains for it in either
         # collection.
         #
         # Unlike _moves_in_progress, never discarded in bulk on a lost
         # or intentional disconnect either: handle_connection_lost() and
-        # disconnect() snapshot every device's own still-active tokens
+        # disconnect() snapshot every identity's own still-active tokens
         # in here first, the same way cancel_pending_move() does for one
-        # device, instead of clearing this dict alongside that one - see
+        # identity, instead of clearing this dict alongside that one - see
         # either method's own comment for why a cancellation recorded
         # here has to outlive a disconnect that clears _moves_in_progress
         # out from under it.
-        self._move_cancel_requested: dict[str, set[object]] = {}
+        self._move_cancel_requested: dict[StatusIdentity, set[object]] = {}
         # True only between a move's write and learning its outcome;
         # _handle_message's t1/tE branches only touch _move_ack_result/
         # _move_ack_event while this is True, so they never fire for a t1/
@@ -1106,14 +1119,14 @@ class SchellenbergUsbApi:
                     # stick's own one-hop accept for whichever write this
                     # is a response to - see _stop_confirmed_at's own
                     # comment in __init__ for how control_blind_stop()
-                    # uses this. Keyed by command_device_id, exactly like
-                    # _last_position_updates/_last_manual_position_syncs
-                    # above, since a resend is sent (and so must be
+                    # uses this. Keyed by the full command identity, exactly
+                    # like _last_position_updates/_last_manual_position_
+                    # syncs above, since a resend is sent (and so must be
                     # matched here) by command identity, regardless of
                     # which status identity actually reported it.
-                    self._stop_confirmed_at[registration.command_device_id] = (
-                        time.monotonic()
-                    )
+                    self._stop_confirmed_at[
+                        (registration.command_device_id, registration.command_enum)
+                    ] = time.monotonic()
                 elif registration is not None and interpretation in ("open", "close"):
                     # Same idea as the stop branch just above, but for a
                     # move: real-world evidence this blind's motor has
@@ -1122,11 +1135,11 @@ class SchellenbergUsbApi:
                     # whichever write this is a response to - see
                     # _move_echo_confirmed_at's own comment in __init__
                     # for how _send_move_resends_and_cleanup() uses this.
-                    # Keyed by (command_device_id, command), not status
-                    # device_id/enum, for the same reason the stop branch
-                    # is keyed by command_device_id alone - a resend is
-                    # sent (and so must be matched here) by command
-                    # identity, regardless of which status identity
+                    # Keyed by (command_device_id, command_enum, command),
+                    # not status device_id/enum, for the same reason the
+                    # stop branch is keyed by the full command identity - a
+                    # resend is sent (and so must be matched here) by
+                    # command identity, regardless of which status identity
                     # actually reported it - and additionally by the raw
                     # command value itself (normalized_command, i.e.
                     # CMD_UP/CMD_DOWN's own "01"/"02"), not just the
@@ -1135,7 +1148,11 @@ class SchellenbergUsbApi:
                     # resend loop already carries, with no reverse lookup
                     # back from "open"/"close" to a command needed.
                     self._move_echo_confirmed_at[
-                        (registration.command_device_id, normalized_command)
+                        (
+                            registration.command_device_id,
+                            registration.command_enum,
+                            normalized_command,
+                        )
                     ] = time.monotonic()
                 identity_role = (
                     "primary"
@@ -1193,14 +1210,17 @@ class SchellenbergUsbApi:
 
                 # If we're in pairing mode and this is a new device
                 if self._pairing_future and not self._pairing_future.done():
-                    known_status_id = any(
-                        key[0] == normalized_device_id
-                        for key in self._registered_entity_keys
-                    )
-                    known_command_id = any(
-                        registered_id.upper() == normalized_device_id
-                        for registered_id in self._registered_devices
-                    )
+                    # Both matched on the full (device_id, device_enum)
+                    # identity, not device_id alone: a multi-channel remote
+                    # reuses one sender ID across all its channels (teaching
+                    # a motor onto one of its channels registers that same
+                    # sender ID as both the cover's command and status
+                    # identity - see async_step_user()'s docstring in
+                    # config_flow.py), so device_id alone would mark every
+                    # other channel of an already-paired remote as "known"
+                    # and block it from ever being paired.
+                    known_status_id = identity in self._registered_entity_keys
+                    known_command_id = identity in self._registered_devices
                     if not known_command_id and not known_status_id:
                         _LOGGER.info(
                             "Pairing candidate detected device_id=%s", device_id
@@ -1247,19 +1267,24 @@ class SchellenbergUsbApi:
                     )
                 # Also broadcast on the capture-wide signal while a status-
                 # frame capture window is open, independent of
-                # normalized_device_id: the ID-only signal above only
-                # reaches a calibration/teach flow whose selected device's
-                # command/pairing identity happens to equal the identity
-                # this frame itself carries. Those two can genuinely differ
-                # for one physical device (see SIGNAL_DEVICE_EVENT_CAPTURE's
-                # own comment in const.py), in which case the signal above
-                # would never fire during that flow's calibration wait -
-                # this is the fallback that lets it still see the frame.
+                # normalized_device_id/normalized_device_enum: the ID-only
+                # signal above only reaches a calibration/teach flow whose
+                # selected device's command/pairing identity happens to
+                # equal the identity this frame itself carries. Those two
+                # can genuinely differ for one physical device (see
+                # SIGNAL_DEVICE_EVENT_CAPTURE's own comment in const.py), in
+                # which case the signal above would never fire during that
+                # flow's calibration wait - this is the fallback that lets
+                # it still see the frame. The enum travels alongside the
+                # device_id (not dropped) so a listener can still tell this
+                # frame apart from a different, already-paired blind's own
+                # confirmed identity when the two happen to share a device_id.
                 if self._status_discovery_frames is not None:
                     async_dispatcher_send(
                         self.hass,
                         SIGNAL_DEVICE_EVENT_CAPTURE,
                         normalized_device_id,
+                        normalized_device_enum,
                         normalized_command,
                     )
             except (IndexError, ValueError) as err:
@@ -1458,7 +1483,10 @@ class SchellenbergUsbApi:
 
     @callback
     def finish_status_frame_capture(
-        self, *, end_reason: str, exclude_device_ids: frozenset[str] = frozenset()
+        self,
+        *,
+        end_reason: str,
+        exclude_device_ids: frozenset[StatusIdentity] = frozenset(),
     ) -> dict[str, Any]:
         """Stop capture and return grouped candidates plus raw phase-labelled frames.
 
@@ -2001,41 +2029,47 @@ class SchellenbergUsbApi:
         return True
 
     @callback
-    def cancel_pending_move(self, device_id: str) -> None:
-        """End device_id's in-flight move retry loop, if it has one.
+    def cancel_pending_move(self, device_id: str, device_enum: str) -> None:
+        """End this device/channel's in-flight move retry loop, if it has one.
 
         Called by async_stop_cover() and the auto-stop-at-target path in
         cover.py right before they send a stop, so a
         control_blind_with_retry() call still waiting out a busy stick for
         *this same blind* gives up instead of resending the open/close
         command after the stop has already gone out. A no-op
-        whenever device_id has no move currently in progress, which is the
-        common case for most stops - never blocks, never raises, safe to
-        call unconditionally before every stop.
+        whenever (device_id, device_enum) has no move currently in
+        progress, which is the common case for most stops - never blocks,
+        never raises, safe to call unconditionally before every stop.
 
-        Deliberately keyed off _moves_in_progress (per device_id) rather
+        Deliberately keyed off _moves_in_progress (per (device_id,
+        device_enum), not device_id alone - a multi-channel remote's single
+        sender ID can legitimately be the command identity of more than one
+        blind, see _registered_devices's own comment in __init__) rather
         than adding to _move_cancel_requested unconditionally: a stop for a
         blind with no move in flight must not leave a stale cancellation
         sitting around for that same blind's next, completely unrelated
-        move to trip over. Checking this device_id's own membership, not a
+        move to trip over. Checking this identity's own membership, not a
         single shared "the one in-progress device", also means a second
-        blind's own concurrent call can never make this check see the
-        wrong device - see _moves_in_progress's own comment in __init__.
+        blind's own concurrent call - whether for a different device_id or
+        one sharing this same device_id on another channel - can never
+        make this check see the wrong device - see _moves_in_progress's
+        own comment in __init__.
 
-        Snapshots this device_id's own currently in-flight call tokens
+        Snapshots this identity's own currently in-flight call tokens
         (there may be more than one - see _moves_in_progress's own comment
         in __init__) into _move_cancel_requested at this exact moment,
-        rather than marking the device_id itself as cancelled: a call for
-        this same device_id that only starts *after* this method returns
+        rather than marking the identity itself as cancelled: a call for
+        this same identity that only starts *after* this method returns
         gets its own, brand new token, which is simply never added here,
         so it is unaffected no matter how long one of the calls actually
         snapshotted here takes to notice and exit - see
         _move_cancel_requested's own comment in __init__ for the bug this
         closes.
         """
-        active = self._moves_in_progress.get(device_id)
+        identity = (device_id, device_enum)
+        active = self._moves_in_progress.get(identity)
         if active:
-            self._move_cancel_requested.setdefault(device_id, set()).update(active)
+            self._move_cancel_requested.setdefault(identity, set()).update(active)
 
     async def control_blind_with_retry(
         self,
@@ -2044,8 +2078,21 @@ class SchellenbergUsbApi:
         *,
         device_id: str | None = None,
         source: str = "cover",
+        move_resends: int | None = None,
+        move_resend_delay: float | None = None,
     ) -> bool:
         """Open or close a blind, retrying "stick busy" until accepted.
+
+        move_resends overrides MOVE_COMMAND_EXTRA_RESENDS (const.py) and
+        move_resend_delay overrides MOVE_COMMAND_RESEND_DELAY_SECONDS, both
+        for this one call, passed through unchanged to
+        _send_move_resends_and_cleanup() below - see that parameter's own
+        paragraph there. None for either (every caller but cover.py's own
+        per-blind override) keeps today's behavior, reading the matching
+        global constant instead - this method never reads config
+        entries/subentries itself (see __init__), so a per-blind value can
+        only ever arrive this way, from a caller that does have access to
+        it.
 
         Never call this for CMD_STOP - a stop has its own, much shorter
         serialization (control_blind_stop()) rather than this method's
@@ -2157,8 +2204,12 @@ class SchellenbergUsbApi:
         # in __init__ for when that happens) - see _move_cancel_requested's
         # own comment in __init__ for why identity, not just membership or
         # a count, is what cancellation actually needs here.
+        # Keyed by the full (device_id, device_enum) identity, not
+        # device_id alone - see _moves_in_progress's own comment in
+        # __init__ for why.
+        identity = (device_id, device_enum)
         move_call_token = object()
-        self._moves_in_progress.setdefault(device_id, set()).add(move_call_token)
+        self._moves_in_progress.setdefault(identity, set()).add(move_call_token)
         requested_at = time.monotonic()
         retry_deadline = requested_at + MOVE_RETRY_OVERALL_TIMEOUT
         # Set just before the one `return True` below that spawns
@@ -2167,7 +2218,7 @@ class SchellenbergUsbApi:
         resend_task_spawned = False
         try:
             while True:
-                if move_call_token in self._move_cancel_requested.get(device_id, ()):
+                if move_call_token in self._move_cancel_requested.get(identity, ()):
                     # Peeked, not discarded - see _move_cancel_requested's
                     # own comment in __init__ for why: a second, concurrent
                     # call for this same device_id may still be retrying
@@ -2278,6 +2329,8 @@ class SchellenbergUsbApi:
                             action,
                             source,
                             requested_at,
+                            move_resends,
+                            move_resend_delay,
                         ),
                         name="schellenberg-move-resend",
                     )
@@ -2289,17 +2342,17 @@ class SchellenbergUsbApi:
                 await asyncio.sleep(0.1)
         finally:
             # Discard only this call's own token, not every token this
-            # device_id has - see _moves_in_progress's own comment in
+            # identity has - see _moves_in_progress's own comment in
             # __init__ for why identity, not just a count, is what this
-            # needs. Popping the device_id entirely once its set is empty
+            # needs. Popping the identity entirely once its set is empty
             # keeps this dict from accumulating stale, empty entries for
-            # devices with nothing genuinely in flight any more; the same
-            # discard-then-pop-if-empty applies to this call's own token in
-            # _move_cancel_requested, so a sibling call still genuinely in
-            # flight for this same device_id keeps seeing its own
-            # cancellation for as long as it is itself still live, with no
-            # regard for whether this call's own token happened to be
-            # cancelled too.
+            # device/channel pairs with nothing genuinely in flight any
+            # more; the same discard-then-pop-if-empty applies to this
+            # call's own token in _move_cancel_requested, so a sibling call
+            # still genuinely in flight for this same identity keeps
+            # seeing its own cancellation for as long as it is itself
+            # still live, with no regard for whether this call's own token
+            # happened to be cancelled too.
             #
             # Skipped whenever resend_task_spawned is True: the detached
             # _send_move_resends_and_cleanup() task spawned above owns
@@ -2313,16 +2366,16 @@ class SchellenbergUsbApi:
             # would silently replace this method's own `return True`/
             # `return False` with `return None`.)
             if not resend_task_spawned:
-                still_in_progress = self._moves_in_progress.get(device_id)
+                still_in_progress = self._moves_in_progress.get(identity)
                 if still_in_progress is not None:
                     still_in_progress.discard(move_call_token)
                     if not still_in_progress:
-                        self._moves_in_progress.pop(device_id, None)
-                still_cancelled = self._move_cancel_requested.get(device_id)
+                        self._moves_in_progress.pop(identity, None)
+                still_cancelled = self._move_cancel_requested.get(identity)
                 if still_cancelled is not None:
                     still_cancelled.discard(move_call_token)
                     if not still_cancelled:
-                        self._move_cancel_requested.pop(device_id, None)
+                        self._move_cancel_requested.pop(identity, None)
 
     async def _send_move_resends_and_cleanup(
         self,
@@ -2332,10 +2385,19 @@ class SchellenbergUsbApi:
         action: str,
         source: str,
         requested_at: float,
+        move_resends: int | None = None,
+        move_resend_delay: float | None = None,
     ) -> None:
         """Fire a just-accepted move's MOVE_COMMAND_EXTRA_RESENDS, detached
         from control_blind_with_retry()'s own return, and retire that
         call's bookkeeping once they're done.
+
+        move_resends, when not None, overrides MOVE_COMMAND_EXTRA_RESENDS
+        for this one call's own resend count, and move_resend_delay,
+        when not None, overrides MOVE_COMMAND_RESEND_DELAY_SECONDS for its
+        own wait between resends - both are the per-blind overrides
+        control_blind_with_retry() received and passed straight through,
+        unchanged, to this, its own detached resend task.
 
         Mirrors control_blind_stop()'s own extra resend after its primary
         stop is accepted - see MOVE_COMMAND_EXTRA_RESENDS's own comment in
@@ -2431,13 +2493,22 @@ class SchellenbergUsbApi:
         lifetime above, but closed either way rather than left resting on
         that margin alone.
         """
+        identity = (device_id, device_enum)
         try:
-            for _ in range(MOVE_COMMAND_EXTRA_RESENDS):
-                await asyncio.sleep(MOVE_COMMAND_RESEND_DELAY_SECONDS)
-                if move_call_token in self._move_cancel_requested.get(device_id, ()):
+            resend_count = (
+                move_resends if move_resends is not None else MOVE_COMMAND_EXTRA_RESENDS
+            )
+            resend_delay = (
+                move_resend_delay
+                if move_resend_delay is not None
+                else MOVE_COMMAND_RESEND_DELAY_SECONDS
+            )
+            for _ in range(resend_count):
+                await asyncio.sleep(resend_delay)
+                if move_call_token in self._move_cancel_requested.get(identity, ()):
                     break
                 if (
-                    self._move_echo_confirmed_at.get((device_id, action), 0.0)
+                    self._move_echo_confirmed_at.get((*identity, action), 0.0)
                     >= requested_at
                 ):
                     break
@@ -2445,16 +2516,16 @@ class SchellenbergUsbApi:
                     device_enum, action, device_id=device_id, source=source
                 )
         finally:
-            still_in_progress = self._moves_in_progress.get(device_id)
+            still_in_progress = self._moves_in_progress.get(identity)
             if still_in_progress is not None:
                 still_in_progress.discard(move_call_token)
                 if not still_in_progress:
-                    self._moves_in_progress.pop(device_id, None)
-            still_cancelled = self._move_cancel_requested.get(device_id)
+                    self._moves_in_progress.pop(identity, None)
+            still_cancelled = self._move_cancel_requested.get(identity)
             if still_cancelled is not None:
                 still_cancelled.discard(move_call_token)
                 if not still_cancelled:
-                    self._move_cancel_requested.pop(device_id, None)
+                    self._move_cancel_requested.pop(identity, None)
 
     async def control_blind_stop(
         self,
@@ -2463,8 +2534,20 @@ class SchellenbergUsbApi:
         device_id: str | None = None,
         source: str = "cover",
         acked_at_out: list[float] | None = None,
+        stop_resends: int | None = None,
+        stop_resend_delay: float | None = None,
     ) -> StopOutcome:
         """Stop a blind, served ahead of any blind's own pending move.
+
+        stop_resends overrides STOP_COMMAND_EXTRA_RESENDS (const.py) and
+        stop_resend_delay overrides STOP_COMMAND_RESEND_DELAY_SECONDS, both
+        for this one call - both the detached _send_stop_resends_and_
+        cleanup() path below and the plain-inline fallback's own loop
+        further down (reached only when device_id is None - see that
+        branch's own comment for why that never happens from a real caller
+        today). None for either (every caller but cover.py's own per-blind
+        override) keeps today's behavior, reading the matching global
+        constant instead.
 
         Returns a StopOutcome rather than a bare bool - see that class's
         own docstring for why CONFIRMED and UNCONFIRMED must never be
@@ -2651,9 +2734,9 @@ class SchellenbergUsbApi:
                 # an untracked resend nothing could ever cancel.
                 if device_id is not None:
                     move_call_token = object()
-                    self._moves_in_progress.setdefault(device_id, set()).add(
-                        move_call_token
-                    )
+                    self._moves_in_progress.setdefault(
+                        (device_id, device_enum), set()
+                    ).add(move_call_token)
                     self.hass.async_create_task(
                         self._send_stop_resends_and_cleanup(
                             device_id,
@@ -2661,12 +2744,23 @@ class SchellenbergUsbApi:
                             device_enum,
                             source,
                             requested_at,
+                            stop_resends,
+                            stop_resend_delay,
                         ),
                         name="schellenberg-stop-resend",
                     )
                 else:
-                    for _ in range(STOP_COMMAND_EXTRA_RESENDS):
-                        await asyncio.sleep(STOP_COMMAND_RESEND_DELAY_SECONDS)
+                    fallback_resend_delay = (
+                        stop_resend_delay
+                        if stop_resend_delay is not None
+                        else STOP_COMMAND_RESEND_DELAY_SECONDS
+                    )
+                    for _ in range(
+                        stop_resends
+                        if stop_resends is not None
+                        else STOP_COMMAND_EXTRA_RESENDS
+                    ):
+                        await asyncio.sleep(fallback_resend_delay)
                         await self.control_blind(
                             device_enum, CMD_STOP, device_id=device_id, source=source
                         )
@@ -2696,10 +2790,19 @@ class SchellenbergUsbApi:
         device_enum: str,
         source: str,
         requested_at: float,
+        stop_resends: int | None = None,
+        stop_resend_delay: float | None = None,
     ) -> None:
         """Fire a just-accepted stop's STOP_COMMAND_EXTRA_RESENDS, detached
         from control_blind_stop()'s own return, and retire that call's
         bookkeeping once they're done.
+
+        stop_resends, when not None, overrides STOP_COMMAND_EXTRA_RESENDS
+        for this one call's own resend count, and stop_resend_delay, when
+        not None, overrides STOP_COMMAND_RESEND_DELAY_SECONDS for its own
+        wait between resends - both are the per-blind overrides
+        control_blind_stop() received and passed straight through,
+        unchanged, to this, its own detached resend task.
 
         Mirrors _send_move_resends_and_cleanup()'s own split and reasoning
         exactly, for the identical problem found on the stop side instead -
@@ -2714,27 +2817,40 @@ class SchellenbergUsbApi:
         cancel_pending_move() first for exactly this reason, mirroring
         async_stop_cover()'s own already-existing call.
         """
+        identity = (device_id, device_enum)
+        confirmation_identity = (device_id.upper(), device_enum.upper())
         try:
-            for _ in range(STOP_COMMAND_EXTRA_RESENDS):
-                await asyncio.sleep(STOP_COMMAND_RESEND_DELAY_SECONDS)
-                if move_call_token in self._move_cancel_requested.get(device_id, ()):
+            resend_count = (
+                stop_resends if stop_resends is not None else STOP_COMMAND_EXTRA_RESENDS
+            )
+            resend_delay = (
+                stop_resend_delay
+                if stop_resend_delay is not None
+                else STOP_COMMAND_RESEND_DELAY_SECONDS
+            )
+            for _ in range(resend_count):
+                await asyncio.sleep(resend_delay)
+                if move_call_token in self._move_cancel_requested.get(identity, ()):
                     break
-                if self._stop_confirmed_at.get(device_id.upper(), 0.0) >= requested_at:
+                if (
+                    self._stop_confirmed_at.get(confirmation_identity, 0.0)
+                    >= requested_at
+                ):
                     break
                 await self.control_blind(
                     device_enum, CMD_STOP, device_id=device_id, source=source
                 )
         finally:
-            still_in_progress = self._moves_in_progress.get(device_id)
+            still_in_progress = self._moves_in_progress.get(identity)
             if still_in_progress is not None:
                 still_in_progress.discard(move_call_token)
                 if not still_in_progress:
-                    self._moves_in_progress.pop(device_id, None)
-            still_cancelled = self._move_cancel_requested.get(device_id)
+                    self._moves_in_progress.pop(identity, None)
+            still_cancelled = self._move_cancel_requested.get(identity)
             if still_cancelled is not None:
                 still_cancelled.discard(move_call_token)
                 if not still_cancelled:
-                    self._move_cancel_requested.pop(device_id, None)
+                    self._move_cancel_requested.pop(identity, None)
 
     async def control_blind_exclusive(
         self,
@@ -2844,7 +2960,7 @@ class SchellenbergUsbApi:
         durable.
         """
         highest_in_use = PAIRING_DEVICE_ENUM_START - 1
-        for device_enum in self._registered_devices.values():
+        for _, device_enum in self._registered_devices:
             try:
                 enum_value = int(device_enum, 16)
                 highest_in_use = max(highest_in_use, enum_value)
@@ -2877,6 +2993,7 @@ class SchellenbergUsbApi:
         *,
         entity_name: str,
         command_device_id: str,
+        command_enum: str,
         primary: bool,
     ) -> None:
         """Register one normalized primary or secondary status identity."""
@@ -2892,6 +3009,7 @@ class SchellenbergUsbApi:
         self._registered_entity_keys[identity] = _StatusIdentityRegistration(
             entity_name=entity_name,
             command_device_id=command_device_id.upper(),
+            command_enum=command_enum.upper(),
             primary=primary,
         )
         if last_message := self._last_received_messages.get(identity):
@@ -2926,13 +3044,16 @@ class SchellenbergUsbApi:
             )
             return
         display_name = entity_name or status_device_id or command_id
-        self._registered_devices[command_id] = command_slot
+        self._registered_devices.add(
+            (str(command_id).upper(), str(command_slot).upper())
+        )
         primary_identity = normalize_status_identity(status_device_id, status_enum)
         if primary_identity is not None:
             self._register_status_identity(
                 primary_identity,
                 entity_name=display_name,
                 command_device_id=command_id,
+                command_enum=command_slot,
                 primary=True,
             )
         secondary_identities = normalize_status_identities(secondary_status_identities)
@@ -2942,6 +3063,7 @@ class SchellenbergUsbApi:
                     identity,
                     entity_name=display_name,
                     command_device_id=command_id,
+                    command_enum=command_slot,
                     primary=False,
                 )
         _LOGGER.debug(
@@ -3017,6 +3139,7 @@ class SchellenbergUsbApi:
     def record_position_update(
         self,
         command_device_id: str,
+        command_enum: str,
         *,
         source: str,
         direction: str,
@@ -3037,50 +3160,67 @@ class SchellenbergUsbApi:
             "position_source": position_source or source,
             "confirmed_since_restart": bool(confirmed_since_restart),
         }
-        normalized_id = command_device_id.upper()
-        self._last_position_updates[normalized_id] = update
+        # Keyed by the full command identity, not command_device_id alone -
+        # a multi-channel remote's single sender ID can legitimately be the
+        # command identity of more than one cover (see _registered_devices's
+        # own comment in __init__), and command_device_id alone would let
+        # one cover's diagnostics overwrite another's.
+        identity = (command_device_id.upper(), command_enum.upper())
+        self._last_position_updates[identity] = update
         if status == "confirmed/manual":
-            self._last_manual_position_syncs[normalized_id] = dict(update)
+            self._last_manual_position_syncs[identity] = dict(update)
 
     @callback
-    def get_last_position_update(self, command_device_id: str) -> dict[str, Any] | None:
+    def get_last_position_update(
+        self, command_device_id: str, command_enum: str
+    ) -> dict[str, Any] | None:
         """Return the latest position calculation for a command identity."""
-        update = self._last_position_updates.get(command_device_id.upper())
+        update = self._last_position_updates.get(
+            (command_device_id.upper(), command_enum.upper())
+        )
         return dict(update) if update is not None else None
 
     @callback
     def get_last_manual_position_sync(
-        self, command_device_id: str
+        self, command_device_id: str, command_enum: str
     ) -> dict[str, Any] | None:
         """Return the most recent manual position correction for a cover."""
-        update = self._last_manual_position_syncs.get(command_device_id.upper())
+        update = self._last_manual_position_syncs.get(
+            (command_device_id.upper(), command_enum.upper())
+        )
         return dict(update) if update is not None else None
 
     @callback
-    def manual_sync_position(self, command_device_id: str, position: int) -> bool:
+    def manual_sync_position(
+        self, command_device_id: str, command_enum: str, position: int
+    ) -> bool:
         """Request an immediate manual position correction on a live cover."""
         if position < 0 or position > 100:
             raise ValueError("manual position must be between 0 and 100")
-        normalized_id = command_device_id.upper()
-        if not any(
-            registered_id.upper() == normalized_id
-            for registered_id in self._registered_devices
-        ):
+        # The full command identity, not command_device_id alone, must be
+        # registered - see _registered_devices's own comment in __init__
+        # for why a multi-channel remote's shared sender ID alone can never
+        # tell two of its covers apart.
+        identity = (command_device_id.upper(), command_enum.upper())
+        if identity not in self._registered_devices:
             _LOGGER.error(
-                "Manual position sync blocked command_device_id=%s position=%d "
-                "reason=cover_not_registered",
-                normalized_id,
+                "Manual position sync blocked command_device_id=%s "
+                "command_enum=%s position=%d reason=cover_not_registered",
+                identity[0],
+                identity[1],
                 position,
             )
             return False
         _LOGGER.warning(
-            "Manual position sync requested command_device_id=%s position=%d",
-            normalized_id,
+            "Manual position sync requested command_device_id=%s "
+            "command_enum=%s position=%d",
+            identity[0],
+            identity[1],
             position,
         )
         async_dispatcher_send(
             self.hass,
-            f"{SIGNAL_MANUAL_POSITION_SYNC}_{normalized_id}",
+            f"{SIGNAL_MANUAL_POSITION_SYNC}_{identity[0]}_{identity[1]}",
             position,
         )
         return True
@@ -3182,8 +3322,8 @@ class SchellenbergUsbApi:
         # always, by its own owning call's `finally` (see
         # resend_task_spawned there for which one that is), so nothing
         # added here outlives the call it was snapshotted for.
-        for device_id, active in self._moves_in_progress.items():
-            self._move_cancel_requested.setdefault(device_id, set()).update(active)
+        for identity, active in self._moves_in_progress.items():
+            self._move_cancel_requested.setdefault(identity, set()).update(active)
         self._moves_in_progress.clear()
 
         error = ConnectionError(f"serial connection lost: {exc}")
@@ -3406,8 +3546,8 @@ class SchellenbergUsbApi:
         # block: snapshot every device's in-flight tokens into
         # _move_cancel_requested before discarding _moves_in_progress,
         # instead of a blind .clear() of both.
-        for device_id, active in self._moves_in_progress.items():
-            self._move_cancel_requested.setdefault(device_id, set()).update(active)
+        for identity, active in self._moves_in_progress.items():
+            self._move_cancel_requested.setdefault(identity, set()).update(active)
         self._moves_in_progress.clear()
         stop_task = self._stop_pairing_task
         self._stop_pairing_task = None

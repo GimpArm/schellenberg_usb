@@ -306,7 +306,7 @@ async def test_set_position_open_confirms_position(
 
     result = await flow.async_step_set_position_open()
 
-    flow._api.manual_sync_position.assert_called_once_with(DEVICE_ID, 100)
+    flow._api.manual_sync_position.assert_called_once_with(DEVICE_ID, DEVICE_ENUM, 100)
     assert result["type"] is FlowResultType.MENU
     assert "manually confirmed at 100%" in flow._developer_notice
     # As of v1.6.0, deliberately NOT also persisted to the subentry (see
@@ -329,7 +329,7 @@ async def test_set_position_closed_confirms_position(
 
     result = await flow.async_step_set_position_closed()
 
-    flow._api.manual_sync_position.assert_called_once_with(DEVICE_ID, 0)
+    flow._api.manual_sync_position.assert_called_once_with(DEVICE_ID, DEVICE_ENUM, 0)
     assert result["type"] is FlowResultType.MENU
     assert "manually confirmed at 0%" in flow._developer_notice
     # As of v1.6.0, deliberately NOT also persisted - see the sibling
@@ -363,7 +363,7 @@ async def test_set_position_manual_applies_given_position(
 
     result = await flow.async_step_set_position_manual(user_input={"position": 37})
 
-    flow._api.manual_sync_position.assert_called_once_with(DEVICE_ID, 37)
+    flow._api.manual_sync_position.assert_called_once_with(DEVICE_ID, DEVICE_ENUM, 37)
     assert result["type"] is FlowResultType.MENU
     assert "manually confirmed at 37%" in flow._developer_notice
     # As of v1.6.0, deliberately NOT also persisted - see

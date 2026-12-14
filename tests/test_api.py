@@ -37,6 +37,7 @@ from custom_components.schellenberg_usb.const import (
     CMD_STOP,
     CMD_TRANSMIT,
     CMD_UP,
+    MOVE_COMMAND_RESEND_DELAY_SECONDS,
     PAIRING_DEVICE_ENUM_START,
     SIGNAL_DEVICE_EVENT,
     SIGNAL_DEVICE_EVENT_CAPTURE,
@@ -580,7 +581,7 @@ async def test_handle_connection_lost_also_unblocks_a_waiting_move_retry(
     below exercises end-to-end through a real task.
     """
     token = object()
-    connected_api._moves_in_progress["ABCDEF"] = {token}
+    connected_api._moves_in_progress[("ABCDEF", "10")] = {token}
     connected_api._move_awaiting_ack = True
     connected_api._move_ack_result = None
 
@@ -597,7 +598,7 @@ async def test_handle_connection_lost_also_unblocks_a_waiting_move_retry(
     # at disconnect time is now treated as cancelled, the same as every
     # other device's own in-flight tokens, instead of this dict being
     # blindly wiped alongside _moves_in_progress.
-    assert connected_api._move_cancel_requested == {"ABCDEF": {token}}
+    assert connected_api._move_cancel_requested == {("ABCDEF", "10"): {token}}
     connected_api._cancel_scheduled_reconnect()
 
 
@@ -606,7 +607,7 @@ async def test_disconnect_also_unblocks_a_waiting_move_retry(
 ) -> None:
     """disconnect()'s own copy of the same cleanup as the test above."""
     token = object()
-    connected_api._moves_in_progress["ABCDEF"] = {token}
+    connected_api._moves_in_progress[("ABCDEF", "10")] = {token}
     connected_api._move_awaiting_ack = True
     connected_api._move_ack_result = None
 
@@ -617,7 +618,7 @@ async def test_disconnect_also_unblocks_a_waiting_move_retry(
     assert connected_api._moves_in_progress == {}
     # See the sibling handle_connection_lost() test above for why this is
     # no longer {}.
-    assert connected_api._move_cancel_requested == {"ABCDEF": {token}}
+    assert connected_api._move_cancel_requested == {("ABCDEF", "10"): {token}}
 
 
 def test_handle_connection_lost_clears_the_last_received_message_cache(
@@ -779,6 +780,78 @@ async def test_control_blind_with_retry_sends_two_extra_resends_after_being_acce
     # three plain CMD_UP writes for the same device, since control_blind()
     # itself never waits for or reacts to a reply (see its own docstring).
     assert len(written(connected_api)) == 3
+
+
+async def test_control_blind_with_retry_honors_a_per_call_move_resends_override(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """move_resends overrides MOVE_COMMAND_EXTRA_RESENDS for this one call -
+    cover.py's own per-blind CONF_MOVE_RESENDS override (config_flow.py's
+    edit step), threaded through to _send_move_resends_and_cleanup(). The
+    global constant is deliberately left at its real value (2) here, only
+    the override is set to 1, so a count equal to the override rather than
+    the global proves this call's own argument is what's actually read.
+    """
+    real_sleep = asyncio.sleep
+
+    async def instant_sleep(*_args: object, **_kwargs: object) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", instant_sleep)
+
+    task = asyncio.ensure_future(
+        connected_api.control_blind_with_retry(
+            "10", CMD_UP, device_id="ABCDEF", move_resends=1
+        )
+    )
+    await _run_until(lambda: len(written(connected_api)) == 1)
+
+    connected_api._handle_message("t1")  # the primary move write is accepted
+
+    assert await asyncio.wait_for(task, timeout=1) is True
+    await connected_api.hass.async_block_till_done()
+    # The primary write plus exactly one resend - not MOVE_COMMAND_EXTRA_
+    # RESENDS' own two, which the override above must take precedence over.
+    assert len(written(connected_api)) == 2
+
+
+async def test_control_blind_with_retry_honors_a_per_call_move_resend_delay_override(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """move_resend_delay overrides MOVE_COMMAND_RESEND_DELAY_SECONDS for
+    this one call's own resend - cover.py's own per-blind CONF_MOVE_
+    RESEND_DELAY override (config_flow.py's edit step), threaded through
+    to _send_move_resends_and_cleanup(). Uses a real, short override
+    (0.2s) with the real, unpatched MOVE_COMMAND_RESEND_DELAY_SECONDS
+    (0.9s) left alone, mirroring test_control_blind_with_retry_returns_
+    before_its_own_resends_finish's own reasoning for using wall-clock
+    time rather than an asyncio.sleep monkeypatch - an instant-sleep
+    patch could not tell "waited out the override" apart from "waited
+    out the real global constant instead".
+    """
+    task = asyncio.ensure_future(
+        connected_api.control_blind_with_retry(
+            "10", CMD_UP, device_id="ABCDEF", move_resends=1, move_resend_delay=0.2
+        )
+    )
+    await _run_until(lambda: len(written(connected_api)) == 1)
+
+    accepted_at = time.monotonic()
+    connected_api._handle_message("t1")  # the primary move write is accepted
+
+    assert await asyncio.wait_for(task, timeout=1) is True
+    # async_block_till_done(), not _run_until() (which only pumps ready
+    # callbacks, nowhere near enough real time for a genuine 0.2s timer to
+    # fire): this actually waits through the detached resend task's own
+    # real sleep, the same way other tests here wait out that same task.
+    # The elapsed bound below then proves the 0.2s override - comfortably
+    # past it, but well under the real MOVE_COMMAND_RESEND_DELAY_SECONDS
+    # this call left unpatched - actually governed the wait, not the
+    # global constant.
+    await connected_api.hass.async_block_till_done()
+    elapsed = time.monotonic() - accepted_at
+    assert len(written(connected_api)) == 2
+    assert 0.15 < elapsed < MOVE_COMMAND_RESEND_DELAY_SECONDS
 
 
 async def test_control_blind_with_retry_skips_the_resend_once_a_real_move_echo_arrives(
@@ -1049,7 +1122,7 @@ async def test_control_blind_with_retry_skips_the_resend_once_a_stop_is_requeste
     # so it is deterministically visible to the task by the time its own
     # resend loop checks it below - not a real race against the task's own
     # timing, which the other new test above already covers on its own.
-    connected_api.cancel_pending_move("ABCDEF")
+    connected_api.cancel_pending_move("ABCDEF", "10")
 
     assert await asyncio.wait_for(task, timeout=1) is True
     # The resend loop itself now runs inside a detached task (see
@@ -1118,14 +1191,14 @@ async def test_control_blind_with_retry_still_cancellable_after_its_own_return(
     # The gap this test is about is real: control_blind_with_retry() has
     # already returned, yet its own token has not been cleaned up yet -
     # deferred to the detached resend task instead.
-    assert len(connected_api._moves_in_progress.get("ABCDEF", ())) == 1
+    assert len(connected_api._moves_in_progress.get(("ABCDEF", "10"), ())) == 1
     # Genuinely still just the primary write: awaited directly rather
     # than through a separate Task, this resumed in the same tick
     # control_blind_with_retry() itself returned in, before the eagerly-
     # started resend task got a turn to resume past its own first sleep.
     assert len(written(connected_api)) == 1
 
-    connected_api.cancel_pending_move("ABCDEF")
+    connected_api.cancel_pending_move("ABCDEF", "10")
 
     await connected_api.hass.async_block_till_done()
     # Still just the primary write - this cancellation, requested right
@@ -1516,7 +1589,7 @@ async def test_handle_connection_lost_cancels_a_still_sleeping_resend_task(
     # cancellation check either - this test coroutine has not itself
     # yielded since the line above, and instant_sleep needs one real
     # event-loop tick to resolve.
-    assert len(connected_api._moves_in_progress.get("ABCDEF", ())) == 1
+    assert len(connected_api._moves_in_progress.get(("ABCDEF", "10"), ())) == 1
 
     connected_api.handle_connection_lost(
         connected_api._protocol,  # type: ignore[arg-type]
@@ -1526,7 +1599,7 @@ async def test_handle_connection_lost_cancels_a_still_sleeping_resend_task(
     # Snapshotted into _move_cancel_requested, not wiped alongside
     # _moves_in_progress - see handle_connection_lost()'s own comment.
     assert connected_api._moves_in_progress == {}
-    assert len(connected_api._move_cancel_requested.get("ABCDEF", ())) == 1
+    assert len(connected_api._move_cancel_requested.get(("ABCDEF", "10"), ())) == 1
 
     # Let the resend task's own first sleep resolve and its loop
     # actually check for the first time.
@@ -1698,6 +1771,66 @@ async def test_control_blind_stop_sends_two_extra_resends_after_being_accepted(
     # plain stop writes for the same device, since control_blind() itself
     # never waits for or reacts to a reply (see its own docstring).
     assert len(written(connected_api)) == 3
+
+
+async def test_control_blind_stop_honors_a_per_call_stop_resends_override(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """stop_resends overrides STOP_COMMAND_EXTRA_RESENDS for this one call -
+    cover.py's own per-blind CONF_STOP_RESENDS override (config_flow.py's
+    edit step), threaded through to _send_stop_resends_and_cleanup(). The
+    global constant is deliberately left at its real value (2) here; 0 is
+    also a deliberate, valid per-blind choice (resends off for this blind -
+    see config_flow.py's own invalid_resend_count validation), so this
+    doubles as coverage that 0 genuinely suppresses every resend, not just
+    some.
+    """
+    real_sleep = asyncio.sleep
+
+    async def instant_sleep(*_args: object, **_kwargs: object) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", instant_sleep)
+
+    task = asyncio.ensure_future(
+        connected_api.control_blind_stop("10", device_id="AAAAAA", stop_resends=0)
+    )
+    await _run_until(lambda: len(written(connected_api)) == 1)
+
+    connected_api._handle_message("t1")  # the primary stop is accepted
+
+    assert await asyncio.wait_for(task, timeout=1) is StopOutcome.CONFIRMED
+    await connected_api.hass.async_block_till_done()
+    # Just the primary stop - the override of 0 must suppress both of
+    # STOP_COMMAND_EXTRA_RESENDS' own resends entirely.
+    assert len(written(connected_api)) == 1
+
+
+async def test_control_blind_stop_honors_a_per_call_stop_resend_delay_override(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """Mirrors test_control_blind_with_retry_honors_a_per_call_move_
+    resend_delay_override above, for stop_resend_delay overriding
+    STOP_COMMAND_RESEND_DELAY_SECONDS and _send_stop_resends_and_
+    cleanup() instead.
+    """
+    task = asyncio.ensure_future(
+        connected_api.control_blind_stop(
+            "10", device_id="AAAAAA", stop_resends=1, stop_resend_delay=0.2
+        )
+    )
+    await _run_until(lambda: len(written(connected_api)) == 1)
+
+    accepted_at = time.monotonic()
+    connected_api._handle_message("t1")  # the primary stop is accepted
+
+    assert await asyncio.wait_for(task, timeout=1) is StopOutcome.CONFIRMED
+    # See the move-side mirror test's own comment above for why this is
+    # async_block_till_done() rather than _run_until().
+    await connected_api.hass.async_block_till_done()
+    elapsed = time.monotonic() - accepted_at
+    assert len(written(connected_api)) == 2
+    assert 0.15 < elapsed < STOP_COMMAND_RESEND_DELAY_SECONDS
 
 
 async def test_control_blind_stop_skips_resends_once_a_real_stop_frame_arrives(
@@ -1950,7 +2083,7 @@ async def test_control_blind_stop_skips_its_own_resend_once_cancelled(
     await _run_until(lambda: resend_sleep_calls == 2)
     assert len(written(connected_api)) == 2
 
-    connected_api.cancel_pending_move("AAAAAA")
+    connected_api.cancel_pending_move("AAAAAA", "10")
     second_resend_gate.set()
 
     await connected_api.hass.async_block_till_done()
@@ -2610,7 +2743,7 @@ async def test_cancel_pending_move_is_a_noop_without_a_move_in_progress(
     or leave a stale cancellation sitting around (see cancel_pending_move()'s
     own docstring for why that would matter for this device's next move).
     """
-    connected_api.cancel_pending_move("ABCDEF")
+    connected_api.cancel_pending_move("ABCDEF", "10")
 
     assert connected_api._move_cancel_requested == {}
 
@@ -2644,7 +2777,7 @@ async def test_cancel_pending_move_ends_a_waiting_retry_loop_for_that_device(
     # looks, it sees both: the busy reply that sends it around the loop
     # again, and the cancellation waiting at the top of that next iteration.
     connected_api._handle_message("tE")  # busy - loop goes around to retry
-    connected_api.cancel_pending_move("ABCDEF")
+    connected_api.cancel_pending_move("ABCDEF", "10")
 
     assert await asyncio.wait_for(task, timeout=1) is False
     # No resend after the busy reply - cancellation was picked up at the
@@ -2669,7 +2802,7 @@ async def test_cancel_pending_move_does_not_affect_a_different_devices_move(
     )
     await asyncio.sleep(0)
 
-    connected_api.cancel_pending_move("BBBBBB")  # unrelated device_id
+    connected_api.cancel_pending_move("BBBBBB", "20")  # unrelated device_id
 
     connected_api._handle_message("t1")
     assert await asyncio.wait_for(task, timeout=1) is True
@@ -2755,7 +2888,7 @@ async def test_cancel_pending_move_is_not_clobbered_by_a_concurrent_second_move(
     # test_cancel_pending_move_ends_a_waiting_retry_loop_for_that_device's
     # own comment above for why this ordering is safe.
     connected_api._handle_message("tE")  # busy - sends A's loop around again
-    connected_api.cancel_pending_move("AAAAAA")
+    connected_api.cancel_pending_move("AAAAAA", "10")
 
     assert await asyncio.wait_for(task_a, timeout=1) is False
     # A's own open command was written exactly once - no resend after the
@@ -2789,7 +2922,7 @@ async def test_cancel_pending_move_is_not_clobbered_by_a_concurrent_second_move(
     # _handle_message()'s own comment, any accepted write does that, not
     # only a move's - so the stop below needs a "t0" before it can reach
     # the wire, the same as any other call would.
-    connected_api.cancel_pending_move("AAAAAA")
+    connected_api.cancel_pending_move("AAAAAA", "10")
     stop_a = asyncio.ensure_future(
         connected_api.control_blind_stop("10", device_id="AAAAAA")
     )
@@ -2803,7 +2936,7 @@ async def test_cancel_pending_move_is_not_clobbered_by_a_concurrent_second_move(
     # B then reaches its own, different target and gets its own stop too -
     # unaffected by anything done for A above. The test ends only once
     # this, B's own stop, has actually been accepted as well.
-    connected_api.cancel_pending_move("BBBBBB")  # same unconditional no-op
+    connected_api.cancel_pending_move("BBBBBB", "20")  # same unconditional no-op
     stop_b = asyncio.ensure_future(
         connected_api.control_blind_stop("20", device_id="BBBBBB")
     )
@@ -2874,7 +3007,7 @@ async def test_cancel_pending_move_reaches_a_still_running_call_after_a_sibling_
     # own token for this exact same device_id, already under way before
     # this one starts.
     sibling_token = object()
-    connected_api._moves_in_progress["ABCDEF"] = {sibling_token}
+    connected_api._moves_in_progress[("ABCDEF", "10")] = {sibling_token}
 
     task = asyncio.ensure_future(
         connected_api.control_blind_with_retry("10", CMD_UP, device_id="ABCDEF")
@@ -2883,8 +3016,8 @@ async def test_cancel_pending_move_reaches_a_still_running_call_after_a_sibling_
     # Both this call's own, freshly minted token and the stand-in sibling's
     # are now in the set - this call's own entry added to it rather than
     # replacing or clobbering what was already there.
-    assert sibling_token in connected_api._moves_in_progress["ABCDEF"]
-    assert len(connected_api._moves_in_progress["ABCDEF"]) == 2
+    assert sibling_token in connected_api._moves_in_progress[("ABCDEF", "10")]
+    assert len(connected_api._moves_in_progress[("ABCDEF", "10")]) == 2
 
     connected_api._handle_message("t1")  # accepted - triggers the resend too
 
@@ -2893,16 +3026,16 @@ async def test_cancel_pending_move_reaches_a_still_running_call_after_a_sibling_
     # spawned above, not by control_blind_with_retry()'s own `finally` any
     # more - see this test's own docstring.
     await connected_api.hass.async_block_till_done()
-    assert connected_api._moves_in_progress == {"ABCDEF": {sibling_token}}
-    assert "ABCDEF" not in connected_api._move_cancel_requested
+    assert connected_api._moves_in_progress == {("ABCDEF", "10"): {sibling_token}}
+    assert ("ABCDEF", "10") not in connected_api._move_cancel_requested
 
     # The stand-in's own claim is still there, so this must still find
     # something to cancel - exactly what the original plain-set
     # implementation could no longer guarantee once this call's own
     # finally had run.
-    connected_api.cancel_pending_move("ABCDEF")
+    connected_api.cancel_pending_move("ABCDEF", "10")
 
-    assert connected_api._move_cancel_requested == {"ABCDEF": {sibling_token}}
+    assert connected_api._move_cancel_requested == {("ABCDEF", "10"): {sibling_token}}
 
 
 async def test_a_fresh_call_is_unaffected_by_a_stale_cancellation(
@@ -2953,9 +3086,9 @@ async def test_a_fresh_call_is_unaffected_by_a_stale_cancellation(
     # Stands in for an earlier, still-in-flight sibling call for this exact
     # device_id that a stop has already been requested for.
     sibling_token = object()
-    connected_api._moves_in_progress["ABCDEF"] = {sibling_token}
-    connected_api.cancel_pending_move("ABCDEF")
-    assert connected_api._move_cancel_requested == {"ABCDEF": {sibling_token}}
+    connected_api._moves_in_progress[("ABCDEF", "10")] = {sibling_token}
+    connected_api.cancel_pending_move("ABCDEF", "10")
+    assert connected_api._move_cancel_requested == {("ABCDEF", "10"): {sibling_token}}
 
     # Only now does a brand new, unrelated call for the same device start -
     # strictly after the cancellation above was already snapshotted.
@@ -2976,7 +3109,7 @@ async def test_a_fresh_call_is_unaffected_by_a_stale_cancellation(
     # proving the fresh call's own success was not caused by its own
     # entry/exit accidentally clearing or disturbing the sibling's
     # unrelated cancellation.
-    assert connected_api._move_cancel_requested == {"ABCDEF": {sibling_token}}
+    assert connected_api._move_cancel_requested == {("ABCDEF", "10"): {sibling_token}}
 
 
 # ---------------------------------------------------------------------------
@@ -3374,6 +3507,28 @@ def test_initialize_next_device_enum_resumes_from_whichever_is_higher(
     assert connected_api.initialize_next_device_enum() == "51"
 
 
+def test_initialize_next_device_enum_tracks_every_enum_sharing_a_device_id(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """A second cover sharing a device_id must not shadow the first one's enum.
+
+    Regression test: a multi-channel remote's single sender ID can
+    legitimately be the command identity of more than one cover, one per
+    channel - but _registered_devices used to be a dict keyed by device_id
+    alone, so registering a second cover on the same device_id silently
+    overwrote the first cover's enum entry. initialize_next_device_enum()
+    would then never see the overwritten enum as in use and could hand it
+    out again to a third pairing attempt, binding two different motors to
+    the same address.
+    """
+    connected_api.register_entity("EFE96F", "21", "Living Room Blind")
+    # Same device_id, lower enum, registered second - the old dict would
+    # have forgotten "21" the moment this overwrote its one entry for it.
+    connected_api.register_entity("EFE96F", "10", "Bedroom Blind")
+
+    assert connected_api.initialize_next_device_enum() == "22"
+
+
 # ---------------------------------------------------------------------------
 # send_raw_transmit(): Developer Tools' raw-payload escape hatch. Also only
 # ever exercised through config_flow.py's send_raw_command step before.
@@ -3698,17 +3853,40 @@ async def test_handle_message_ss_frame_resolves_pairing_future_for_unknown_devic
     assert received == []
 
 
+async def test_handle_message_ss_frame_pairs_second_channel_of_known_remote(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """A second channel of an already-paired remote must still pair.
+
+    Regression test: a hand transmitter that reuses one sender ID across
+    all its channels - distinguished only by the enum byte - used to
+    never get a second channel paired once the first was already
+    registered, because the pairing-candidate check compared device_id
+    alone, so every other channel of that same remote looked "already
+    known" and the pairing future never resolved.
+    """
+    connected_api.register_entity("EFE96F", "21", "Living Room Blind")
+    connected_api._pairing_future = connected_api.hass.loop.create_future()
+
+    # Same sender ID as the registered cover above, different channel/enum
+    # ("51" vs "21") - the exact collision this test exists to catch.
+    connected_api._handle_message("ss" + "51" + "EFE96F" + CMD_STOP + "00000000")
+
+    assert connected_api._pairing_future.done()
+    assert connected_api._pairing_future.result() == "EFE96F"
+
+
 async def test_handle_message_ss_frame_skips_capture_signal_when_no_capture_active(
     connected_api: SchellenbergUsbApi,
 ) -> None:
     """No status-frame capture window is open, so SIGNAL_DEVICE_EVENT_CAPTURE
     must not fire - only the two existing, identity-specific signals may.
     """
-    received: list[tuple[str, str]] = []
+    received: list[tuple[str, str, str]] = []
 
     @callback
-    def _on_capture_event(device_id: str, command: str) -> None:
-        received.append((device_id, command))
+    def _on_capture_event(device_id: str, enum: str, command: str) -> None:
+        received.append((device_id, enum, command))
 
     async_dispatcher_connect(
         connected_api.hass, SIGNAL_DEVICE_EVENT_CAPTURE, _on_capture_event
@@ -3732,11 +3910,11 @@ async def test_handle_message_ss_frame_broadcasts_capture_signal_during_capture(
     they are keyed to (see SIGNAL_DEVICE_EVENT_CAPTURE's own comment in
     const.py).
     """
-    received: list[tuple[str, str]] = []
+    received: list[tuple[str, str, str]] = []
 
     @callback
-    def _on_capture_event(device_id: str, command: str) -> None:
-        received.append((device_id, command))
+    def _on_capture_event(device_id: str, enum: str, command: str) -> None:
+        received.append((device_id, enum, command))
 
     async_dispatcher_connect(
         connected_api.hass, SIGNAL_DEVICE_EVENT_CAPTURE, _on_capture_event
@@ -3745,7 +3923,7 @@ async def test_handle_message_ss_frame_broadcasts_capture_signal_during_capture(
 
     connected_api._handle_message("ss" + "10" + "FEDCBA" + CMD_UP + "00000000")
 
-    assert received == [("FEDCBA", CMD_UP)]
+    assert received == [("FEDCBA", "10", CMD_UP)]
 
 
 async def test_handle_message_caps_the_status_discovery_frame_list(

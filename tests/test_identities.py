@@ -453,7 +453,7 @@ def test_summarize_status_discovery_frames_excludes_foreign_identity_by_default(
     ]
 
     result = summarize_status_discovery_frames(
-        frames, exclude_device_ids=frozenset({"FFFFFF"})
+        frames, exclude_device_ids=frozenset({("FFFFFF", "09")})
     )
 
     assert result["primary"] is not None
@@ -507,7 +507,7 @@ def test_summarize_status_discovery_frames_full_sequence_admits_foreign_id() -> 
     ]
 
     result = summarize_status_discovery_frames(
-        frames, exclude_device_ids=frozenset({"FFFFFF"})
+        frames, exclude_device_ids=frozenset({("FFFFFF", "09")})
     )
 
     assert result["primary"] is None
@@ -541,7 +541,7 @@ def test_summarize_status_discovery_frames_partial_sequence_match_stays_excluded
     ]
 
     result = summarize_status_discovery_frames(
-        frames, exclude_device_ids=frozenset({"FFFFFF"})
+        frames, exclude_device_ids=frozenset({("FFFFFF", "09")})
     )
 
     assert result["primary"] is None
@@ -613,7 +613,7 @@ def test_summarize_status_discovery_frames_phase_confirmation_admits_foreign_id(
     ]
 
     result = summarize_status_discovery_frames(
-        frames, exclude_device_ids=frozenset({"7953A7"})
+        frames, exclude_device_ids=frozenset({("7953A7", "43")})
     )
 
     assert result["primary"] is not None
@@ -658,7 +658,7 @@ def test_summarize_status_discovery_frames_single_leg_overlap_stays_excluded() -
     ]
 
     result = summarize_status_discovery_frames(
-        frames, exclude_device_ids=frozenset({"112233"})
+        frames, exclude_device_ids=frozenset({("112233", "05")})
     )
 
     assert result["primary"] is not None
@@ -709,7 +709,7 @@ def test_summarize_status_discovery_frames_both_commands_one_leg_excluded() -> N
     ]
 
     result = summarize_status_discovery_frames(
-        frames, exclude_device_ids=frozenset({"112233"})
+        frames, exclude_device_ids=frozenset({("112233", "05")})
     )
 
     assert result["primary"] is not None

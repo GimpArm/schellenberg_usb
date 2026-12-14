@@ -1,7 +1,9 @@
 """Options flow for Schellenberg USB hub.
 
 Hub options allow changing the USB serial port path. Calibration is handled
-exclusively during blind subentry pairing and not exposed here.
+exclusively during blind subentry pairing and not exposed here. Imports
+`probatio` (not `voluptuous`) for schema validation - see `__init__.py`'s
+own docstring and import comment for why.
 """
 
 from __future__ import annotations
@@ -9,7 +11,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-import voluptuous as vol
+# See __init__.py's own import comment for why probatio replaces
+# voluptuous here.
+import probatio
 from homeassistant.config_entries import ConfigFlowResult, OptionsFlow
 from homeassistant.helpers import selector
 
@@ -62,9 +66,9 @@ class SchellenbergOptionsFlowHandler(OptionsFlow):
 
         return self.async_show_form(
             step_id="init",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         CONF_SERIAL_PORT, default=current_port
                     ): selector.TextSelector(),
                 }

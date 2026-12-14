@@ -1,4 +1,8 @@
-"""Config flow for Schellenberg USB integration."""
+"""Config flow for Schellenberg USB integration.
+
+Imports `probatio` (not `voluptuous`) for schema validation - see
+`__init__.py`'s own docstring and import comment for why.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +11,9 @@ import logging
 from collections.abc import Awaitable
 from typing import Any, cast
 
-import voluptuous as vol
+# See __init__.py's own import comment for why probatio replaces
+# voluptuous here.
+import probatio
 from homeassistant import config_entries
 from homeassistant.config_entries import (
     ConfigFlowResult,
@@ -35,6 +41,8 @@ from .const import (
     CONF_INITIAL_POSITION,
     CONF_INVERT_DIRECTION,
     CONF_LAST_CALIBRATION,
+    CONF_MOVE_RESEND_DELAY,
+    CONF_MOVE_RESENDS,
     CONF_OPEN_TIME,
     CONF_OPEN_TIME_SECONDS,
     CONF_SECONDARY_STATUS_IDENTITIES,
@@ -42,17 +50,24 @@ from .const import (
     CONF_STATUS_DEVICE_ID,
     CONF_STATUS_ENUM,
     CONF_STATUS_IDENTITY_SOURCE,
+    CONF_STOP_RESEND_DELAY,
+    CONF_STOP_RESENDS,
     DEFAULT_TRAVEL_TIME_SECONDS,
     DOMAIN,
+    MOVE_COMMAND_EXTRA_RESENDS,
+    MOVE_COMMAND_RESEND_DELAY_SECONDS,
     STATUS_IDENTITY_SOURCE_CALIBRATION,
     STATUS_IDENTITY_SOURCE_MANUAL,
     STATUS_IDENTITY_SOURCE_REMOTE_DISCOVERY,
     STATUS_IDENTITY_SOURCE_UNKNOWN,
+    STOP_COMMAND_EXTRA_RESENDS,
+    STOP_COMMAND_RESEND_DELAY_SECONDS,
     SUBENTRY_TYPE_BLIND,
     TEST_COMMAND_DELAY,
     resolve_direction_command,
 )
 from .identities import (
+    StatusIdentity,
     format_status_identities,
     normalize_status_identities,
     normalize_status_identity,
@@ -251,9 +266,9 @@ class SchellenbergUsbConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Return a form with a (prefilled) serial port field."""
         return self.async_show_form(
             step_id=step_id,
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         CONF_SERIAL_PORT, default=default_port
                     ): selector.TextSelector(),
                 }
@@ -264,8 +279,8 @@ class SchellenbergUsbConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 def _foreign_capture_device_ids(
     entry: Any, *, exclude_subentry_id: str | None = None
-) -> frozenset[str]:
-    """Collect every *other* blind's own confirmed device identities.
+) -> frozenset[StatusIdentity]:
+    """Collect every *other* blind's own confirmed (device_id, enum) identities.
 
     Used to scope CalibrationFlowHandler's capture-wide fallback listener
     (options_flow_calibration.py's handle_capture_event) to frames that
@@ -275,31 +290,46 @@ def _foreign_capture_device_ids(
     this one's movement-start/stop wait instead, corrupting the open/close
     time being measured.
 
-    Deliberately permissive otherwise: an id belonging to *nobody* yet -
-    including this same blind's own not-yet-discovered or not-yet-
+    Keyed by the full (device_id, enum) identity, not device_id alone - a
+    multi-channel remote's single sender ID can legitimately be the
+    command identity of more than one blind (see _registered_devices's
+    own comment in api.py's __init__). Excluding by bare device_id would
+    wrongly reject the very blind being calibrated/recalibrated whenever
+    it happens to share its device_id with another, already-paired blind
+    on a different channel - exactly the frames this capture window
+    exists to still catch. Found in review.
+
+    Deliberately permissive otherwise: an identity belonging to *nobody*
+    yet - including this same blind's own not-yet-discovered or not-yet-
     persisted real status identity - is never excluded by this, since
     that is exactly the ambiguity the capture-wide fallback exists to
     tolerate for a brand-new pairing or a first recalibration (see
     test_differing_status_identity_still_completes_via_capture_signal in
-    tests/test_options_flow_calibration.py). Only a device id positively
+    tests/test_options_flow_calibration.py). Only an identity positively
     claimed by some *other* blind subentry is ever excluded.
     """
-    foreign_ids: set[str] = set()
+    foreign_identities: set[StatusIdentity] = set()
     for other_subentry in entry.subentries.values():
         if other_subentry.subentry_id == exclude_subentry_id:
             continue
         if other_subentry.subentry_type != SUBENTRY_TYPE_BLIND:
             continue
         data = other_subentry.data
-        for key in (CONF_COMMAND_DEVICE_ID, CONF_DEVICE_ID, CONF_STATUS_DEVICE_ID):
-            value = data.get(key)
-            if value:
-                foreign_ids.add(str(value).strip().upper())
-        for identity in normalize_status_identities(
-            data.get(CONF_SECONDARY_STATUS_IDENTITIES)
-        ):
-            foreign_ids.add(identity[0])
-    return frozenset(foreign_ids)
+        command_identity = normalize_status_identity(
+            data.get(CONF_COMMAND_DEVICE_ID) or data.get(CONF_DEVICE_ID, ""),
+            data.get(CONF_COMMAND_ENUM) or data.get(CONF_DEVICE_ENUM, ""),
+        )
+        if command_identity is not None:
+            foreign_identities.add(command_identity)
+        status_identity = normalize_status_identity(
+            data.get(CONF_STATUS_DEVICE_ID, ""), data.get(CONF_STATUS_ENUM, "")
+        )
+        if status_identity is not None:
+            foreign_identities.add(status_identity)
+        foreign_identities.update(
+            normalize_status_identities(data.get(CONF_SECONDARY_STATUS_IDENTITIES))
+        )
+    return frozenset(foreign_identities)
 
 
 class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
@@ -460,7 +490,9 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         _LOGGER.debug("Pairing step user input: %s", user_input)
         if user_input is None:
             _LOGGER.info("Showing pairing form")
-            return self.async_show_form(step_id=step_id, data_schema=vol.Schema({}))
+            return self.async_show_form(
+                step_id=step_id, data_schema=probatio.Schema({})
+            )
 
         # Get the hub entry (parent config entry)
         hub_entry = self._get_entry()
@@ -543,9 +575,17 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
     def _finish_pairing(
         self, *, title: str, data: dict[str, Any]
     ) -> SubentryFlowResult:
-        """Create the subentry for the newly paired blind."""
+        """Create the subentry for the newly paired blind.
+
+        unique_id combines device_id and device_enum - device_id alone
+        would collide with (and abort as already_configured against)
+        another channel of the same multi-channel remote already paired as
+        its own, separate cover. Found in review.
+        """
         return self.async_create_entry(
-            title=title, data=data, unique_id=self._pending_device_id
+            title=title,
+            data=data,
+            unique_id=f"{self._pending_device_id}_{self._pending_device_enum}",
         )
 
     def _test_motor_placeholders(self) -> dict[str, str]:
@@ -567,7 +607,7 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         }
 
     @staticmethod
-    def _test_direction_schema() -> vol.Schema:
+    def _test_direction_schema() -> probatio.Schema:
         """Build the required, no-default direction-choice field.
 
         A third, clearly non-answer placeholder option occupies the
@@ -580,9 +620,9 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         "open"/"close") with an explicit on-screen error instead of
         picking a direction on its own.
         """
-        return vol.Schema(
+        return probatio.Schema(
             {
-                vol.Required("test_direction"): selector.SelectSelector(
+                probatio.Required("test_direction"): selector.SelectSelector(
                     selector.SelectSelectorConfig(
                         options=["unselected", "open", "close"],
                         mode=selector.SelectSelectorMode.LIST,
@@ -717,7 +757,7 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         }
 
     @staticmethod
-    def _motor_moved_result_schema(*, allow_wrong_motor: bool) -> vol.Schema:
+    def _motor_moved_result_schema(*, allow_wrong_motor: bool) -> probatio.Schema:
         """Build the required, no-default motor-moved-result field.
 
         Shared by both did_motor_move workflows, so a defaulted
@@ -741,9 +781,9 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         options = ["unselected", "yes", "no"]
         if allow_wrong_motor:
             options.append("wrong_motor")
-        return vol.Schema(
+        return probatio.Schema(
             {
-                vol.Required("motor_moved_result"): selector.SelectSelector(
+                probatio.Required("motor_moved_result"): selector.SelectSelector(
                     selector.SelectSelectorConfig(
                         options=options,
                         mode=selector.SelectSelectorMode.LIST,
@@ -884,7 +924,7 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         """
         if user_input is None:
             return self.async_show_form(
-                step_id="wrong_motor_reset_notice", data_schema=vol.Schema({})
+                step_id="wrong_motor_reset_notice", data_schema=probatio.Schema({})
             )
 
         api = self._get_entry().runtime_data
@@ -929,7 +969,7 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         """
         if user_input is None:
             return self.async_show_form(
-                step_id="test_success", data_schema=vol.Schema({})
+                step_id="test_success", data_schema=probatio.Schema({})
             )
         return await self.async_step_calibration_initial_state(None)
 
@@ -962,7 +1002,11 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         number Home Assistant already knows precisely. Each field stays
         fully editable regardless - a real measured leg is still just a
         default, not forced, in case
-        the person has reason to distrust that particular run.
+        the person has reason to distrust that particular run. That
+        default, and the time the person actually submits for either
+        field, are both rounded to two decimal places, matching the
+        fields' own 0.01 step below - see this function's own comment on
+        the rounding itself for why.
         """
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -976,33 +1020,49 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
                 errors["base"] = "initial_state_required"
 
             if not errors:
-                self._pending_open_time = float(user_input[CONF_OPEN_TIME_SECONDS])
-                self._pending_close_time = float(user_input[CONF_CLOSE_TIME_SECONDS])
+                # Rounded to two decimal places, matching this field's
+                # own NumberSelectorConfig step of 0.01 below - keeps
+                # whatever gets stored here on a value that field (and
+                # the "Edit" form, which reads this same CONF_OPEN_TIME/
+                # CONF_CLOSE_TIME) will always accept again later.
+                self._pending_open_time = round(
+                    float(user_input[CONF_OPEN_TIME_SECONDS]), 2
+                )
+                self._pending_close_time = round(
+                    float(user_input[CONF_CLOSE_TIME_SECONDS]), 2
+                )
                 self._pending_initial_position = pending_initial_position
                 return await self.async_step_status_discovery_choice()
 
         recorded_open_time, recorded_close_time = (
             self._get_calibration_handler().recorded_leg_times()
         )
-        open_time_key: vol.Marker = (
-            vol.Required(CONF_OPEN_TIME_SECONDS, default=round(recorded_open_time, 2))
+        # Rounded to two decimal places, matching the NumberSelectorConfig
+        # below's own step=0.01, so a real measured time always lands on
+        # a value that field will accept.
+        open_time_key: probatio.Marker = (
+            probatio.Required(
+                CONF_OPEN_TIME_SECONDS, default=round(recorded_open_time, 2)
+            )
             if recorded_open_time is not None
-            else vol.Required(CONF_OPEN_TIME_SECONDS)
+            else probatio.Required(CONF_OPEN_TIME_SECONDS)
         )
-        close_time_key: vol.Marker = (
-            vol.Required(CONF_CLOSE_TIME_SECONDS, default=round(recorded_close_time, 2))
+        close_time_key: probatio.Marker = (
+            probatio.Required(
+                CONF_CLOSE_TIME_SECONDS, default=round(recorded_close_time, 2)
+            )
             if recorded_close_time is not None
-            else vol.Required(CONF_CLOSE_TIME_SECONDS)
+            else probatio.Required(CONF_CLOSE_TIME_SECONDS)
         )
 
         return self.async_show_form(
             step_id="manual_times",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
                     open_time_key: selector.NumberSelector(
                         selector.NumberSelectorConfig(
                             min=0.1,
-                            step=0.1,
+                            step=0.01,
                             unit_of_measurement="s",
                             mode=selector.NumberSelectorMode.BOX,
                         )
@@ -1010,12 +1070,12 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
                     close_time_key: selector.NumberSelector(
                         selector.NumberSelectorConfig(
                             min=0.1,
-                            step=0.1,
+                            step=0.01,
                             unit_of_measurement="s",
                             mode=selector.NumberSelectorMode.BOX,
                         )
                     ),
-                    vol.Required("initial_state"): selector.SelectSelector(
+                    probatio.Required("initial_state"): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=["unselected", "open", "closed"],
                             mode=selector.SelectSelectorMode.LIST,
@@ -1107,9 +1167,9 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
 
             return self.async_show_form(
                 step_id="name_device",
-                data_schema=vol.Schema(
+                data_schema=probatio.Schema(
                     {
-                        vol.Optional(CONF_DEVICE_NAME): selector.TextSelector(),
+                        probatio.Optional(CONF_DEVICE_NAME): selector.TextSelector(),
                     }
                 ),
                 description_placeholders={
@@ -1289,7 +1349,9 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         last_secondary = api.get_last_secondary_frame(
             details["secondary_status_identities"]
         ) or dict(empty_frame)
-        last_position = api.get_last_position_update(details["command_device_id"]) or {
+        last_position = api.get_last_position_update(
+            details["command_device_id"], details["command_enum"]
+        ) or {
             "source": _runtime_translation_text(self.hass, "position_none_recorded"),
             "direction": "--",
             "position_source": "unknown",
@@ -1300,7 +1362,7 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
             "time": "--",
         }
         last_manual_sync = api.get_last_manual_position_sync(
-            details["command_device_id"]
+            details["command_device_id"], details["command_enum"]
         )
         if not isinstance(last_manual_sync, dict):
             last_manual_sync = {
@@ -1540,13 +1602,16 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         details = self._developer_details()
         _LOGGER.warning(
             "Developer Tools manual position sync clicked selected_blind=%s "
-            "command_device_id=%s position=%d",
+            "command_device_id=%s command_enum=%s position=%d",
             details["name"],
             details["command_device_id"],
+            details["command_enum"],
             position,
         )
         try:
-            synced = api.manual_sync_position(details["command_device_id"], position)
+            synced = api.manual_sync_position(
+                details["command_device_id"], details["command_enum"], position
+            )
         except (TypeError, ValueError):
             _LOGGER.exception(
                 "Developer Tools manual position sync rejected "
@@ -1603,9 +1668,9 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
             default_position = 50
         return self.async_show_form(
             step_id="set_position_manual",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required("position", default=default_position): (
+                    probatio.Required("position", default=default_position): (
                         selector.NumberSelector(
                             selector.NumberSelectorConfig(
                                 min=0,
@@ -1785,7 +1850,7 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         if user_input is None:
             return self.async_show_form(
                 step_id="discover_status",
-                data_schema=vol.Schema({}),
+                data_schema=probatio.Schema({}),
                 description_placeholders=placeholders,
             )
 
@@ -1795,14 +1860,14 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         except ConnectionError:
             return self.async_show_form(
                 step_id="discover_status",
-                data_schema=vol.Schema({}),
+                data_schema=probatio.Schema({}),
                 errors={"base": "status_discovery_unavailable"},
                 description_placeholders=placeholders,
             )
         except RuntimeError:
             return self.async_show_form(
                 step_id="discover_status",
-                data_schema=vol.Schema({}),
+                data_schema=probatio.Schema({}),
                 errors={"base": "status_discovery_busy"},
                 description_placeholders=placeholders,
             )
@@ -1816,7 +1881,7 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         if user_input is None:
             return self.async_show_form(
                 step_id="confirm_status_discovery",
-                data_schema=vol.Schema({}),
+                data_schema=probatio.Schema({}),
                 description_placeholders=self._status_discovery_placeholders(),
             )
 
@@ -2028,7 +2093,7 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         if user_input is None:
             return self.async_show_form(
                 step_id="teach_motor",
-                data_schema=vol.Schema({}),
+                data_schema=probatio.Schema({}),
                 description_placeholders={
                     "selected_blind": str(details["name"]),
                     "command_device_id": details["command_device_id"],
@@ -2140,9 +2205,9 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
 
         return self.async_show_form(
             step_id="send_raw_command",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required("payload", default=default_payload): (
+                    probatio.Required("payload", default=default_payload): (
                         selector.TextSelector()
                     )
                 }
@@ -2350,9 +2415,9 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         )
         return self.async_show_form(
             step_id="copy_diagnostics",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required("diagnostics", default=diagnostics): (
+                    probatio.Required("diagnostics", default=diagnostics): (
                         selector.TextSelector(
                             selector.TextSelectorConfig(multiline=True)
                         )
@@ -2402,7 +2467,13 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
     async def async_step_edit(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
-        """Edit a blind while preserving its subentry and entity unique IDs."""
+        """Edit a blind while preserving its subentry and entity unique IDs.
+
+        The submitted open/close times and resend delays are all rounded
+        to two decimal places before being stored, matching each of those
+        fields' own 0.01 step - see this function's own comments on that
+        rounding for why.
+        """
         entry = self._get_entry()
         subentry = self._get_reconfigure_subentry()
         current_data = dict(subentry.data)
@@ -2456,8 +2527,18 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
                 for identity in secondary_identities
                 if primary_identity is None or identity != primary_identity
             )
-            open_time = float(user_input[CONF_OPEN_TIME_SECONDS])
-            close_time = float(user_input[CONF_CLOSE_TIME_SECONDS])
+            # Rounded to two decimal places immediately on parsing, matching
+            # these fields' own NumberSelectorConfig step=0.01 further down
+            # - keeps whatever gets stored here on a value that field will
+            # always accept again the next time this form opens.
+            open_time = round(float(user_input[CONF_OPEN_TIME_SECONDS]), 2)
+            close_time = round(float(user_input[CONF_CLOSE_TIME_SECONDS]), 2)
+            move_resends = int(user_input[CONF_MOVE_RESENDS])
+            stop_resends = int(user_input[CONF_STOP_RESENDS])
+            # Same reasoning as the open/close-time fields just above, for
+            # these fields' own NumberSelectorConfig step=0.01 instead.
+            move_resend_delay = round(float(user_input[CONF_MOVE_RESEND_DELAY]), 2)
+            stop_resend_delay = round(float(user_input[CONF_STOP_RESEND_DELAY]), 2)
 
             if not device_name:
                 errors[CONF_DEVICE_NAME] = "required"
@@ -2482,19 +2563,47 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
                 errors[CONF_OPEN_TIME_SECONDS] = "invalid_travel_time"
             if close_time <= 0:
                 errors[CONF_CLOSE_TIME_SECONDS] = "invalid_travel_time"
+            # Zero is a deliberate, valid choice here (disables resends for
+            # just this blind) - only a negative count is rejected, unlike
+            # open_time/close_time above where zero itself is already
+            # invalid.
+            if move_resends < 0:
+                errors[CONF_MOVE_RESENDS] = "invalid_resend_count"
+            if stop_resends < 0:
+                errors[CONF_STOP_RESENDS] = "invalid_resend_count"
+            # Same reasoning as the resend counts above: 0 is a deliberate,
+            # valid choice (fire a resend immediately, with no wait at
+            # all), only a negative delay is rejected.
+            if move_resend_delay < 0:
+                errors[CONF_MOVE_RESEND_DELAY] = "invalid_resend_delay"
+            if stop_resend_delay < 0:
+                errors[CONF_STOP_RESEND_DELAY] = "invalid_resend_delay"
 
+            # Compares the full (device_id, enum) command identity, not
+            # command_device_id alone - a multi-channel remote's single
+            # sender ID legitimately identifies more than one blind (see
+            # _registered_devices's own comment in api.py's __init__), so
+            # command_device_id alone would falsely block saving this edit
+            # against another cover that merely shares the same sender ID
+            # on a different channel. Found in review.
             if any(
                 candidate.subentry_id != subentry.subentry_id
-                and str(
-                    candidate.data.get(CONF_COMMAND_DEVICE_ID)
-                    or candidate.data.get(CONF_DEVICE_ID, "")
-                ).upper()
-                == command_device_id
+                and (
+                    str(
+                        candidate.data.get(CONF_COMMAND_DEVICE_ID)
+                        or candidate.data.get(CONF_DEVICE_ID, "")
+                    ).upper(),
+                    str(
+                        candidate.data.get(CONF_COMMAND_ENUM)
+                        or candidate.data.get(CONF_DEVICE_ENUM, "")
+                    ).upper(),
+                )
+                == (command_device_id, command_enum)
                 for candidate in entry.subentries.values()
             ):
                 errors[CONF_DEVICE_ID] = "already_configured"
 
-            # The command_device_id check above has no equivalent for the
+            # The command identity check above has no equivalent for the
             # primary status identity: _register_status_identity() in
             # api.py silently reassigns a status identity from one entity
             # to another at runtime (only a _LOGGER.warning, no UI error, no
@@ -2553,6 +2662,10 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
                         ),
                         CONF_OPEN_TIME: open_time,
                         CONF_CLOSE_TIME: close_time,
+                        CONF_MOVE_RESENDS: move_resends,
+                        CONF_STOP_RESENDS: stop_resends,
+                        CONF_MOVE_RESEND_DELAY: move_resend_delay,
+                        CONF_STOP_RESEND_DELAY: stop_resend_delay,
                         CONF_INVERT_DIRECTION: bool(
                             user_input.get(CONF_INVERT_DIRECTION, False)
                         ),
@@ -2573,64 +2686,124 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
 
         return self.async_show_form(
             step_id="edit",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         CONF_DEVICE_NAME,
                         default=subentry.title,
                     ): selector.TextSelector(),
-                    vol.Required(
+                    probatio.Required(
                         CONF_DEVICE_ID,
                         default=command_device_id,
                     ): selector.TextSelector(),
-                    vol.Required(
+                    probatio.Required(
                         CONF_DEVICE_ENUM,
                         default=command_enum,
                     ): selector.TextSelector(),
-                    vol.Optional(
+                    probatio.Optional(
                         CONF_STATUS_DEVICE_ID,
                         default=status_device_id,
                     ): selector.TextSelector(),
-                    vol.Optional(
+                    probatio.Optional(
                         CONF_STATUS_ENUM,
                         default=status_enum,
                     ): selector.TextSelector(),
-                    vol.Optional(
+                    probatio.Optional(
                         CONF_SECONDARY_STATUS_IDENTITIES,
                         default=secondary_status_text,
                     ): selector.TextSelector(
                         selector.TextSelectorConfig(multiline=True)
                     ),
                     # No `min` here either - see the matching comment on
-                    # this step's own `invalid_travel_time` validation above.
-                    vol.Required(
+                    # this step's own `invalid_travel_time` validation
+                    # above. The 0.01 step is kept in sync with the
+                    # matching rounding at parse time above.
+                    probatio.Required(
                         CONF_OPEN_TIME_SECONDS,
                         default=current_data.get(
                             CONF_OPEN_TIME, DEFAULT_TRAVEL_TIME_SECONDS
                         ),
                     ): selector.NumberSelector(
                         selector.NumberSelectorConfig(
-                            step=0.1,
+                            step=0.01,
                             unit_of_measurement="s",
                             mode=selector.NumberSelectorMode.BOX,
                         )
                     ),
-                    vol.Required(
+                    probatio.Required(
                         CONF_CLOSE_TIME_SECONDS,
                         default=current_data.get(
                             CONF_CLOSE_TIME, DEFAULT_TRAVEL_TIME_SECONDS
                         ),
                     ): selector.NumberSelector(
                         selector.NumberSelectorConfig(
-                            step=0.1,
+                            step=0.01,
                             unit_of_measurement="s",
                             mode=selector.NumberSelectorMode.BOX,
                         )
                     ),
-                    vol.Optional(
+                    probatio.Optional(
                         CONF_INVERT_DIRECTION,
                         default=current_data.get(CONF_INVERT_DIRECTION, False),
                     ): selector.BooleanSelector(),
+                    # No `min` here either, for the same reason as the
+                    # open/close time fields above - see this step's own
+                    # `invalid_resend_count` validation, which accepts 0
+                    # (resends off for this blind) but rejects negative
+                    # counts raw schema errors would otherwise reject
+                    # untranslated.
+                    probatio.Required(
+                        CONF_MOVE_RESENDS,
+                        default=current_data.get(
+                            CONF_MOVE_RESENDS, MOVE_COMMAND_EXTRA_RESENDS
+                        ),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            step=1,
+                            mode=selector.NumberSelectorMode.BOX,
+                        )
+                    ),
+                    probatio.Required(
+                        CONF_STOP_RESENDS,
+                        default=current_data.get(
+                            CONF_STOP_RESENDS, STOP_COMMAND_EXTRA_RESENDS
+                        ),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            step=1,
+                            mode=selector.NumberSelectorMode.BOX,
+                        )
+                    ),
+                    # Same reasoning as the resend-count fields above, for
+                    # this step's own `invalid_resend_delay` validation
+                    # instead - 0 (no wait between resends) is accepted,
+                    # only a negative delay is not. The 0.01 step is kept
+                    # in sync with the matching rounding at parse time
+                    # above.
+                    probatio.Required(
+                        CONF_MOVE_RESEND_DELAY,
+                        default=current_data.get(
+                            CONF_MOVE_RESEND_DELAY, MOVE_COMMAND_RESEND_DELAY_SECONDS
+                        ),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            step=0.01,
+                            unit_of_measurement="s",
+                            mode=selector.NumberSelectorMode.BOX,
+                        )
+                    ),
+                    probatio.Required(
+                        CONF_STOP_RESEND_DELAY,
+                        default=current_data.get(
+                            CONF_STOP_RESEND_DELAY, STOP_COMMAND_RESEND_DELAY_SECONDS
+                        ),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            step=0.01,
+                            unit_of_measurement="s",
+                            mode=selector.NumberSelectorMode.BOX,
+                        )
+                    ),
                 }
             ),
             errors=errors,

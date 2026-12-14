@@ -36,19 +36,24 @@ from .const import (
     CONF_INITIAL_POSITION,
     CONF_INVERT_DIRECTION,
     CONF_LAST_CONFIRMED_POSITION,
+    CONF_MOVE_RESEND_DELAY,
+    CONF_MOVE_RESENDS,
     CONF_OPEN_TIME,
     CONF_SECONDARY_STATUS_IDENTITIES,
     CONF_SERIAL_PORT,
     CONF_STATUS_DEVICE_ID,
     CONF_STATUS_ENUM,
     CONF_STATUS_IDENTITY_SOURCE,
+    CONF_STOP_RESEND_DELAY,
+    CONF_STOP_RESENDS,
     DEFAULT_TRAVEL_TIME_SECONDS,
     DOMAIN,
     EVENT_STARTED_MOVING_DOWN,
     EVENT_STARTED_MOVING_UP,
     EVENT_STOPPED,
-    EXTERNAL_MOVE_START_LATENCY_SECONDS,
     MAX_STOP_LEAD_PERCENT,
+    MOVE_COMMAND_EXTRA_RESENDS,
+    MOVE_COMMAND_RESEND_DELAY_SECONDS,
     NEAR_END_STOP_SNAP_TOLERANCE_PERCENT,
     POSITION_UPDATE_LOOP_TIMEOUT_SECONDS,
     SIGNAL_CALIBRATION_COMPLETED,
@@ -56,7 +61,9 @@ from .const import (
     SIGNAL_MANUAL_POSITION_SYNC,
     SIGNAL_STICK_STATUS_UPDATED,
     STATUS_IDENTITY_SOURCE_UNKNOWN,
+    STOP_COMMAND_EXTRA_RESENDS,
     STOP_COMMAND_LATENCY_SECONDS,
+    STOP_COMMAND_RESEND_DELAY_SECONDS,
     SUBENTRY_TYPE_BLIND,
     SchellenbergConfigEntry,
     resolve_direction_command,
@@ -429,6 +436,29 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._travel_time_close: float = device_data_dict.get(
             CONF_CLOSE_TIME, DEFAULT_TRAVEL_TIME_SECONDS
         )
+        # Per-blind overrides of MOVE_COMMAND_EXTRA_RESENDS/STOP_COMMAND_
+        # EXTRA_RESENDS and MOVE_COMMAND_RESEND_DELAY_SECONDS/STOP_COMMAND_
+        # RESEND_DELAY_SECONDS (api.py/const.py) - absent for any blind that
+        # has never set its own value via config_flow.py's edit step, in
+        # which case this falls back to that same global default, mirroring
+        # the travel-time fallback just above. Passed explicitly into
+        # api.py's control_blind_with_retry()/control_blind_stop() below
+        # rather than read there directly, since api.py has no reference to
+        # config entries/subentries at all (see its own __init__) - this is
+        # the one place with access to both this blind's own subentry data
+        # and every api.py call site that needs it.
+        self._move_resends: int = device_data_dict.get(
+            CONF_MOVE_RESENDS, MOVE_COMMAND_EXTRA_RESENDS
+        )
+        self._stop_resends: int = device_data_dict.get(
+            CONF_STOP_RESENDS, STOP_COMMAND_EXTRA_RESENDS
+        )
+        self._move_resend_delay: float = device_data_dict.get(
+            CONF_MOVE_RESEND_DELAY, MOVE_COMMAND_RESEND_DELAY_SECONDS
+        )
+        self._stop_resend_delay: float = device_data_dict.get(
+            CONF_STOP_RESEND_DELAY, STOP_COMMAND_RESEND_DELAY_SECONDS
+        )
         # This blind's own persisted CONF_INITIAL_POSITION startup
         # fallback, set by pairing, calibration, manual entry, or a
         # Developer Tools position sync. None only for a blind paired
@@ -450,13 +480,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._is_newly_registered_entity = is_newly_registered_entity
         self._move_start_time: float | None = None
         self._move_start_position: int | None = None
-        # Whether self._move_start_time above was backdated by
-        # EXTERNAL_MOVE_START_LATENCY_SECONDS for the move currently
-        # tracked (or being tracked) under it - read by _update_position()
-        # to ramp that backdating in rather than apply it in full from
-        # this move's very first tick. See that constant's own comment in
-        # const.py, and _update_position()'s own docstring, for why.
-        self._move_start_backdated = False
         self._position_update_task: asyncio.Task[None] | None = None
         self._target_position: int | None = None
         # True for the whole async_open_cover()/async_close_cover() body,
@@ -577,8 +600,9 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         # (see CONF_LAST_CONFIRMED_POSITION's own comment in const.py)
         # before falling all the way back to the calibration anchor below.
         # Exists because restore_state itself is not always reliable (a
-        # known Home Assistant Core regression on some versions; see
-        # CHANGELOG.md's v1.6.0 entry) - this backup does not depend on it.
+        # brief, since-fixed Home Assistant Core regression; see
+        # CHANGELOG.md's v1.6.0 entry for the corrected timeline) - this
+        # backup does not depend on it.
         restored_from_own_backup = False
         if (
             not restored_from_ha
@@ -715,7 +739,8 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
-                f"{SIGNAL_MANUAL_POSITION_SYNC}_{self._command_device_id.upper()}",
+                f"{SIGNAL_MANUAL_POSITION_SYNC}_{self._command_device_id.upper()}_"
+                f"{self._command_enum.upper()}",
                 self._handle_manual_position_sync,
             )
         )
@@ -761,10 +786,10 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         itself. Every code path that changes the reported position calls
         this before returning; see each call site's own comment.
 
-        Only the single most recent call per device survives (api.py's own
-        _last_position_updates simply overwrites its dict entry each time),
-        so previous_position does not uniformly mean "immediately before
-        this exact call" - most call sites do mean that, but
+        Only the single most recent call per command identity survives
+        (api.py's own _last_position_updates simply overwrites its dict
+        entry each time), so previous_position does not uniformly mean
+        "immediately before this exact call" - most call sites do mean that, but
         _apply_decoded_event()'s own STOPPED branch and async_stop_cover()
         both deliberately pass the position from where the whole move
         started instead, since that is the only version of "previous"
@@ -780,6 +805,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         """
         self._api.record_position_update(
             self._command_device_id,
+            self._command_enum,
             source=source,
             direction=direction,
             previous_position=previous_position,
@@ -968,7 +994,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         # removal (the same mechanism async_stop_cover() uses), rather than
         # leaving it transmitting RF for a blind Home Assistant no longer
         # has an entity for. A no-op if nothing is in flight.
-        self._api.cancel_pending_move(self._command_device_id)
+        self._api.cancel_pending_move(self._command_device_id, self._command_enum)
         await self._async_shutdown_position_tracking("entity removal or entry unload")
         await super().async_will_remove_from_hass()
 
@@ -1009,20 +1035,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         _has_live_guessed_tracking_in_direction()'s own docstring - keeping
         its original start position/time intact instead of rebasing them
         to this later confirmation.
-
-        A STARTED_MOVING event confirming a genuinely externally-triggered
-        move (genuinely_idle below) has self._move_start_time backdated by
-        EXTERNAL_MOVE_START_LATENCY_SECONDS (const.py - see its own comment
-        for why): unlike an open/close issued through this integration,
-        which sets that timestamp synchronously at command-send time, an
-        externally triggered move only reaches this branch once its
-        wireless echo has been decoded, systematically later than the
-        blind actually started moving. self._move_start_backdated is set
-        alongside it, read by _update_position()'s own ramp rather than
-        applying that backdating in full from this move's very first tick
-        - see that method's own docstring for why. Applies the same way
-        regardless of direction, since this branch runs the same code path
-        for either one.
 
         A STOPPED event that confirms a real, tracked move (not the
         never-actually-confirmed guess discarded to unknown just below)
@@ -1137,10 +1149,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             self._position_tracking_is_guessed = False
             if not is_redundant_repeat and not is_confirming_live_guess:
                 self._move_start_time = time.monotonic()
-                self._move_start_backdated = genuinely_idle
-                if genuinely_idle:
-                    # Backdated - see this method's own docstring.
-                    self._move_start_time -= EXTERNAL_MOVE_START_LATENCY_SECONDS
                 self._move_start_position = self._attr_current_cover_position
             self._position_source_kind = source_kind
             self._position_confirmed_since_restart = True
@@ -1163,8 +1171,8 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             # remote/electric strap winder press that never goes through this
             # integration's own command path), so a move's best-effort resend
             # cannot restart the motor right after a legitimate stop. A no-op
-            # when nothing is in flight for this device_id.
-            self._api.cancel_pending_move(self._command_device_id)
+            # when nothing is in flight for this device/channel identity.
+            self._api.cancel_pending_move(self._command_device_id, self._command_enum)
             if self._position_tracking_is_guessed:
                 # This move's direction was never actually confirmed by the
                 # primary identity's own echo (see
@@ -1391,7 +1399,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         # natural endstop.
         self._target_position = None
         self._move_start_time = time.monotonic()
-        self._move_start_backdated = False
         self._move_start_position = self._attr_current_cover_position
         self._position_source_kind = "secondary identity activity"
         self._position_confirmed_since_restart = True
@@ -1799,7 +1806,9 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                             # manual one - cancel_pending_move() comes first because the
                             # move ending here may still have control_blind_with_retry()
                             # retrying it.
-                            self._api.cancel_pending_move(self._command_device_id)
+                            self._api.cancel_pending_move(
+                                self._command_device_id, self._command_enum
+                            )
                             # control_blind_stop() waits for this move's own open/close
                             # write to finish transmitting and is briefly serialized
                             # against other writes too - closes the same gap
@@ -1809,6 +1818,8 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                             stop_outcome = await self._api.control_blind_stop(
                                 self._command_enum,
                                 device_id=self._command_device_id,
+                                stop_resends=self._stop_resends,
+                                stop_resend_delay=self._stop_resend_delay,
                             )
                             if stop_outcome is not StopOutcome.CONFIRMED:
                                 # Neither FAILED nor UNCONFIRMED is safe to treat as a
@@ -2122,19 +2133,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         travel time; see that method's own docstring for how it derives
         the value - found in review.
 
-        self._move_start_backdated, when set (_apply_decoded_event()'s own
-        STARTED_MOVING branch - see that branch's own docstring), ramps
-        EXTERNAL_MOVE_START_LATENCY_SECONDS's own backdating in over the
-        real time since this move was actually detected, rather than
-        crediting it in full on this move's very first tick - found in
-        review: uncompensated, that instant, fixed credit showed up as a
-        visible jump away from this move's true starting position, and
-        inflated the position a quick stop lands on soon after. Reaches
-        the same total as today's unramped calculation once that many
-        seconds have really passed, so a long move's own final position
-        (EXTERNAL_MOVE_START_LATENCY_SECONDS's original purpose) is
-        unaffected.
-
         Returns whether self._attr_current_cover_position actually changed
         as a result of this call (always False on either early return
         below, since neither one touches it). Read by
@@ -2161,33 +2159,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             0.0,
             (as_of if as_of is not None else time.monotonic()) - self._move_start_time,
         )
-        if self._move_start_backdated:
-            # Ramps in rather than applying in full from the very first
-            # tick - see this method's own docstring for why, and for the
-            # long-move case where this converges back to elapsed_time
-            # itself, unchanged. Rounded to microseconds afterward: found
-            # in review - self._move_start_time was itself derived by
-            # subtracting this same EXTERNAL_MOVE_START_LATENCY_SECONDS
-            # from a real time.monotonic() reading, and undoing that
-            # subtraction here does not always land back on exactly the
-            # original value in IEEE-754 floating point, landing a few
-            # ULPs short of - or past - a clean boundary instead;
-            # harmless on its own, but int()'s truncation below can turn
-            # that into a whole extra percent of error at any tick where
-            # the true, unrounded value would otherwise land exactly on
-            # an integer boundary - not only the instant of detection or
-            # this ramp's own boundary, the two points this fix was
-            # first written to make exact. Microsecond precision is many
-            # orders of magnitude finer than this kind of floating-point
-            # noise ever reaches, and many orders of magnitude coarser
-            # than what could ever shift a whole percent of any travel
-            # time this integration supports.
-            elapsed_time = min(
-                elapsed_time,
-                2 * max(0.0, elapsed_time - EXTERNAL_MOVE_START_LATENCY_SECONDS),
-            )
-            elapsed_time = round(elapsed_time, 6)
-
         # Guard against a zero/negative travel time (corrupt or hand-edited
         # config data): dividing by it would raise ZeroDivisionError inside
         # this background task and silently freeze position tracking.
@@ -2265,7 +2236,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         stale resends could still land after this new move has already
         started and silently re-stop it.
         """
-        self._api.cancel_pending_move(self._command_device_id)
+        self._api.cancel_pending_move(self._command_device_id, self._command_enum)
         if not _preserve_target:
             # A plain open request always means "go all the way to 100" -
             # clear any stale target left over from an earlier partial move.
@@ -2331,7 +2302,11 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         # either for a genuinely new open - only once this call below
         # actually succeeds.
         if not await self._api.control_blind_with_retry(
-            self._command_enum, action, device_id=self._command_device_id
+            self._command_enum,
+            action,
+            device_id=self._command_device_id,
+            move_resends=self._move_resends,
+            move_resend_delay=self._move_resend_delay,
         ):
             # Re-check rather than trust the pre-await snapshot: a real status
             # frame can land while this write was in flight and already
@@ -2408,7 +2383,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             # an intermediate stop's own trigger instant, already compensated
             # for on purpose, rather than responsiveness on every move.
             self._move_start_time = time.monotonic()
-            self._move_start_backdated = False
             self._start_position_tracking()
         self.async_write_ha_state()
 
@@ -2427,7 +2401,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         own mirror of this split for why it exists, including its own
         cancel_pending_move() first line.
         """
-        self._api.cancel_pending_move(self._command_device_id)
+        self._api.cancel_pending_move(self._command_device_id, self._command_enum)
         if not _preserve_target:
             # Same reasoning as async_open_cover: a plain close always targets
             # 0, so drop any stale partial-move target first.
@@ -2475,7 +2449,11 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         # async_open_cover() above. Also the same: tracking is deliberately
         # not (re)started above for a genuinely new close either.
         if not await self._api.control_blind_with_retry(
-            self._command_enum, action, device_id=self._command_device_id
+            self._command_enum,
+            action,
+            device_id=self._command_device_id,
+            move_resends=self._move_resends,
+            move_resend_delay=self._move_resend_delay,
         ):
             # Re-check rather than trust the pre-await snapshot: a real status
             # frame can land while this write was in flight and already
@@ -2534,7 +2512,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             # Plain time.monotonic() - see async_open_cover()'s own mirror of
             # this point for why.
             self._move_start_time = time.monotonic()
-            self._move_start_backdated = False
             self._start_position_tracking()
         self.async_write_ha_state()
 
@@ -2666,7 +2643,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         # First, before any other statement: ends this device's own move
         # retry loop now so it cannot resend the open/close command after
         # the stop below has already gone out.
-        self._api.cancel_pending_move(self._command_device_id)
+        self._api.cancel_pending_move(self._command_device_id, self._command_enum)
         _LOGGER.debug(
             "Stopping cover %s (command_id=%s enum=%s)",
             self._device_name,
@@ -2687,6 +2664,8 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             self._command_enum,
             device_id=self._command_device_id,
             acked_at_out=stop_acked_at_out,
+            stop_resends=self._stop_resends,
+            stop_resend_delay=self._stop_resend_delay,
         )
         if stop_outcome is StopOutcome.FAILED:
             # The stop never reached the stick. Nothing else has been touched

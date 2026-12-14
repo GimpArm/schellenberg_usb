@@ -251,14 +251,17 @@ def _remote_discovery_sequence_match_length(commands: list[str]) -> int:
 def summarize_status_discovery_frames(
     frames: Iterable[Mapping[str, Any]],
     *,
-    exclude_device_ids: frozenset[str] = frozenset(),
+    exclude_device_ids: frozenset[StatusIdentity] = frozenset(),
 ) -> dict[str, Any]:
     """Group one bounded remote-capture window and choose its tracking stream.
 
-    exclude_device_ids: device ids positively confirmed to belong to some
-    *other*, already-paired blind on this hub (see config_flow.py's
-    _foreign_capture_device_ids() for how calibration computes this). By
-    default these can never become "primary"/"secondary"/appear in
+    exclude_device_ids: (device_id, enum) identities positively confirmed
+    to belong to some *other*, already-paired blind on this hub (see
+    config_flow.py's _foreign_capture_device_ids() for how calibration
+    computes this) - keyed by the full identity, not device_id alone, so a
+    multi-channel remote's shared sender ID never makes this capture's own
+    blind look foreign to itself. By default these can never become
+    "primary"/"secondary"/appear in
     "groups" or "unknown_commands" - excluded from identity *selection*
     entirely, not merely deprioritized - while still counting toward the
     capture's own total frame count, for diagnostic transparency. Without
@@ -408,7 +411,7 @@ def summarize_status_discovery_frames(
     candidates = [
         group
         for group in groups.values()
-        if group["device_id"] not in exclude_device_ids
+        if (group["device_id"], group["enum"]) not in exclude_device_ids
         and recognized.intersection(group["commands"])
     ]
     primary = (
@@ -435,7 +438,7 @@ def summarize_status_discovery_frames(
     selectable_groups = [
         group
         for group in groups.values()
-        if group["device_id"] not in exclude_device_ids
+        if (group["device_id"], group["enum"]) not in exclude_device_ids
         or group["remote_discovery_sequence_match_length"] == full_sequence_length
         or (
             group["phase_confirmed_opening_frame_count"] > 0
