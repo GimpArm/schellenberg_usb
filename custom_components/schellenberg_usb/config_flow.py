@@ -1131,6 +1131,13 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
                 "entity_id": device_id,
                 "name": device_name,
                 "enum": device_enum,
+                # Full raw-teach identity for _notify_calibration_completed()
+                # to hand off to cover.py's _handle_calibration_completed() -
+                # device_id alone would collide with another channel of the
+                # same multi-channel remote already registered as its own,
+                # separate cover. Found in review.
+                "command_device_id": str(device_id).strip().upper(),
+                "command_enum": str(device_enum).strip().upper().zfill(2),
                 # This is a brand-new pairing, so there is no subentry of its
                 # own yet to exclude - every *other* blind already on this
                 # hub is a candidate to exclude from the capture-wide
@@ -2861,6 +2868,15 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
                 "foreign_capture_device_ids": _foreign_capture_device_ids(
                     self._get_entry(), exclude_subentry_id=subentry.subentry_id
                 ),
+                # Full command identity for _notify_calibration_completed()
+                # to hand off to cover.py's _handle_calibration_completed() -
+                # stable_id alone is not enough here: a subentry paired
+                # before the composite unique_id fix still carries a bare,
+                # device_id-only one (see that fix's own comment above), so
+                # two channels of the same multi-channel remote could share
+                # it and both update on one's recalibration. Found in review.
+                "command_device_id": str(command_device_id).strip().upper(),
+                "command_enum": str(command_enum).strip().upper().zfill(2),
             }
         )
 

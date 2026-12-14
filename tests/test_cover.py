@@ -5244,10 +5244,32 @@ async def test_handle_calibration_completed_ignores_a_different_device(
     configured blind to 0% as well.
     """
     api = MagicMock()
-    cover = _build_cover(hass, api, device_id="ABCDEF")
+    cover = _build_cover(hass, api, device_id="ABCDEF", device_enum="10")
     cover._attr_current_cover_position = 55
 
-    cover._handle_calibration_completed("A_DIFFERENT_DEVICE", 12.0, 9.0, 0)
+    cover._handle_calibration_completed("A_DIFFERENT_DEVICE", "10", 12.0, 9.0, 0)
+
+    assert cover._attr_current_cover_position == 55
+
+
+async def test_handle_calibration_completed_ignores_a_sibling_sharing_device_id(
+    hass: HomeAssistant,
+) -> None:
+    """Same device_id, different enum - a genuine multi-channel-remote
+    sibling, not a different device - must be ignored too.
+
+    Regression test: self._device_id (unique only for a subentry paired
+    after the composite unique_id fix - see that fix's own comment in
+    config_flow.py) used to be this guard's whole comparison, so two
+    channels of the same remote were indistinguishable here and one's
+    recalibration could silently overwrite the other's travel times and
+    position. Found in review.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_id="ABCDEF", device_enum="10")
+    cover._attr_current_cover_position = 55
+
+    cover._handle_calibration_completed("ABCDEF", "11", 12.0, 9.0, 0)
 
     assert cover._attr_current_cover_position == 55
 
@@ -5259,10 +5281,10 @@ async def test_handle_calibration_completed_updates_travel_times_and_closes(
     options_flow_calibration.py's calibration_initial_state step.
     """
     api = MagicMock()
-    cover = _build_cover(hass, api, device_id="ABCDEF")
+    cover = _build_cover(hass, api, device_id="ABCDEF", device_enum="10")
     cover._attr_current_cover_position = 55
 
-    cover._handle_calibration_completed("ABCDEF", 18.5, 16.5, 0)
+    cover._handle_calibration_completed("ABCDEF", "10", 18.5, 16.5, 0)
 
     assert cover._travel_time_open == 18.5
     assert cover._travel_time_close == 16.5
@@ -5280,10 +5302,10 @@ async def test_handle_calibration_completed_can_end_open_instead_of_closed(
     longer hardcoded to 0.
     """
     api = MagicMock()
-    cover = _build_cover(hass, api, device_id="ABCDEF")
+    cover = _build_cover(hass, api, device_id="ABCDEF", device_enum="10")
     cover._attr_current_cover_position = 55
 
-    cover._handle_calibration_completed("ABCDEF", 18.5, 16.5, 100)
+    cover._handle_calibration_completed("ABCDEF", "10", 18.5, 16.5, 100)
 
     assert cover._travel_time_open == 18.5
     assert cover._travel_time_close == 16.5

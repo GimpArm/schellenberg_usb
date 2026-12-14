@@ -1111,18 +1111,28 @@ class CalibrationFlowHandler:
         A no-op if self._selected_device was somehow never set - every
         real caller already aborted earlier in that case, so this only
         guards against being called out of order. Otherwise dispatches
-        SIGNAL_CALIBRATION_COMPLETED with the entity (or device) id,
-        rounded travel times, and ending position; cover.py's own
-        _handle_calibration_completed() listens for this to update the
-        running entity's travel times and current position without
-        waiting for the subentry/config-entry update this same call is
-        about to trigger to reload the whole integration.
+        SIGNAL_CALIBRATION_COMPLETED with the full (device_id, enum)
+        command identity, rounded travel times, and ending position;
+        cover.py's own _handle_calibration_completed() listens for this to
+        update the running entity's travel times and current position
+        without waiting for the subentry/config-entry update this same
+        call is about to trigger to reload the whole integration.
+
+        Identified by the full command identity, not by stable_id/entity_id
+        alone (as this used to do) - a subentry paired before the composite
+        unique_id fix still carries a bare, device_id-only one, under which
+        two channels of the same multi-channel remote are indistinguishable;
+        this signal is hub-wide (no per-identity suffix in its own name, see
+        const.py), so that was the only guard against one channel's
+        recalibration also overwriting a *different* channel's travel times
+        and position. Found in review.
         """
         if self._selected_device is not None:
             async_dispatcher_send(
                 self.flow.hass,
                 SIGNAL_CALIBRATION_COMPLETED,
-                self._selected_device.get("entity_id", self._selected_device["id"]),
+                self._selected_device["command_device_id"],
+                self._selected_device["command_enum"],
                 round(open_time, 2),
                 round(close_time, 2),
                 ending_position,

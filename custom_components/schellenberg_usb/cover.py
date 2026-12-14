@@ -891,6 +891,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
     def _handle_calibration_completed(
         self,
         device_id: str,
+        device_enum: str,
         open_time: float,
         close_time: float,
         ending_position: int,
@@ -900,8 +901,15 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         ending_position is whichever end stop the last-driven leg of the
         calibration (open or close - the person's own choice, see
         options_flow_calibration.py's calibration_initial_state step) reached.
+
+        Matched against this entity's own full (device_id, device_enum)
+        command identity, not self._device_id alone - SIGNAL_CALIBRATION_
+        COMPLETED is hub-wide (see its own comment in const.py), and
+        self._device_id is only unique when the subentry was paired after
+        the composite unique_id fix; a bare device_id is shared across
+        every channel of the same multi-channel remote. Found in review.
         """
-        if device_id != self._device_id:
+        if device_id != self._command_device_id or device_enum != self._command_enum:
             return
 
         previous_position = self._attr_current_cover_position
