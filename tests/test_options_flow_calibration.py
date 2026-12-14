@@ -833,18 +833,23 @@ async def test_recalibrating_persists_new_times_and_notifies_the_live_entity(
     assert updated.data[CONF_OPEN_TIME] >= 0.1
     assert updated.data[CONF_CLOSE_TIME] >= 0.1
     assert len(signals) == 1
-    assert signals[0][0] == DEVICE_ID  # entity_id fell back to the device id
-    # Choosing initial_state="closed" runs open-leg-first (see
+    # args are (command_device_id, command_enum, open_time, close_time,
+    # ending_position) - the full command identity, not just entity_id/id,
+    # since SIGNAL_CALIBRATION_COMPLETED is hub-wide and a bare device_id
+    # would be shared by every channel of the same multi-channel remote
+    # (see _notify_calibration_completed()'s own comment). Choosing
+    # initial_state="closed" runs open-leg-first (see
     # _advance_through_open_leg above), so the close leg ran last and the
-    # blind ended up closed - args are
-    # (entity_id, open_time, close_time, ending_position).
-    assert signals[0][3] == 0
+    # blind ended up closed.
+    assert signals[0][0] == DEVICE_ID
+    assert signals[0][1] == DEVICE_ENUM
+    assert signals[0][4] == 0
     # Recalibrating an already-paired blind also refreshes
     # CONF_INITIAL_POSITION, the durable startup fallback (see that
     # constant's own comment in cover.py, and the comment on this same key
     # in options_flow_calibration.py's data_updates dict), not just the
     # blind's *live* position via the SIGNAL_CALIBRATION_COMPLETED
-    # hand-off just asserted on above (signals[0][3]) - otherwise this
+    # hand-off just asserted on above (signals[0][4]) - otherwise this
     # persisted fallback would stay stuck at whatever an earlier pairing
     # had left (or nothing at all). Same ending_position as the live
     # hand-off above, for the same reason.
@@ -971,13 +976,18 @@ async def test_close_leg_first_then_open_leg_ends_at_open_position(
     assert updated.data[CONF_OPEN_TIME] >= 0.1
     assert updated.data[CONF_CLOSE_TIME] >= 0.1
     assert len(signals) == 1
+    # See the equivalent assertions in test_recalibrating_persists_new_
+    # times_and_notifies_the_live_entity above for why args are
+    # (command_device_id, command_enum, open_time, close_time,
+    # ending_position).
     assert signals[0][0] == DEVICE_ID
-    assert signals[0][3] == 100
+    assert signals[0][1] == DEVICE_ENUM
+    assert signals[0][4] == 100
     # Mirror of the CONF_INITIAL_POSITION assertion in test_recalibrating_
     # persists_new_times_and_notifies_the_live_entity above, for this test's
     # own close-leg-first/ends-open order - see that assertion's comment for
     # why this persistence matters. Same ending_position as the live
-    # hand-off (signals[0][3]) just above.
+    # hand-off (signals[0][4]) just above.
     assert updated.data[CONF_INITIAL_POSITION] == 100
 
 
@@ -1015,6 +1025,8 @@ def _build_bare_handler(
         "id": DEVICE_ID,
         "entity_id": DEVICE_ID,
         "name": "Living Room Blind",
+        "command_device_id": DEVICE_ID,
+        "command_enum": DEVICE_ENUM,
     }
     handler._open_time = 21.5
     handler._close_time = 19.5
