@@ -3764,28 +3764,19 @@ async def test_handle_message_ss_frame_unmatched_device_skips_the_per_entity_sig
     connected_api: SchellenbergUsbApi,
 ) -> None:
     """An "ss" frame from a device nobody registered still gets recorded
-    (matched=False, for diagnostics) and still dispatches the ID-only
-    signal - used for calibration before any entity exists - but the
-    second, entity-specific signal only fires once something is actually
-    registered for that exact device_id/enum (see the test above).
+    (matched=False, for diagnostics), but the entity-specific signal only
+    fires once something is actually registered for that exact
+    device_id/enum (see the test above).
     """
-    id_only: list[str] = []
     id_and_enum: list[str] = []
 
-    # See the @callback note in the test above - without it these listeners
-    # would run on the executor, racing the assertions below instead of
+    # See the @callback note in the test above - without it this listener
+    # would run on the executor, racing the assertion below instead of
     # being guaranteed to have run by the time _handle_message() returns.
-    @callback
-    def _on_id_only(command: str) -> None:
-        id_only.append(command)
-
     @callback
     def _on_id_and_enum(command: str) -> None:
         id_and_enum.append(command)
 
-    async_dispatcher_connect(
-        connected_api.hass, f"{SIGNAL_DEVICE_EVENT}_FEDCBA", _on_id_only
-    )
     async_dispatcher_connect(
         connected_api.hass, f"{SIGNAL_DEVICE_EVENT}_FEDCBA_20", _on_id_and_enum
     )
@@ -3796,7 +3787,6 @@ async def test_handle_message_ss_frame_unmatched_device_skips_the_per_entity_sig
     assert frame is not None
     assert frame["matched"] is False
     assert frame["identity_role"] == "unmatched"
-    assert id_only == [CMD_STOP]
     assert id_and_enum == []
 
 
@@ -3836,14 +3826,20 @@ async def test_handle_message_ss_frame_resolves_pairing_future_for_unknown_devic
     """While pair_device_and_wait() is listening, an "ss" frame from a
     device nobody has registered yet is treated as the pairing candidate:
     the pairing future resolves, and the function returns immediately
-    afterwards - the diagnostic frame above is still recorded, but the
-    dispatcher signal further down is never reached for a device that
-    isn't configured as a cover yet.
+    afterwards - the diagnostic frame above is still recorded, but even
+    the capture-wide signal further down is never reached, despite an
+    open capture window that would otherwise guarantee it fires.
     """
-    received: list[str] = []
+    received: list[tuple[str, str, str]] = []
+
+    @callback
+    def _on_capture_event(device_id: str, enum: str, command: str) -> None:
+        received.append((device_id, enum, command))
+
     async_dispatcher_connect(
-        connected_api.hass, f"{SIGNAL_DEVICE_EVENT}_112233", received.append
+        connected_api.hass, SIGNAL_DEVICE_EVENT_CAPTURE, _on_capture_event
     )
+    connected_api.start_status_frame_capture(phase="opening")
     connected_api._pairing_future = connected_api.hass.loop.create_future()
 
     connected_api._handle_message("ss" + "30" + "112233" + CMD_STOP + "00000000")

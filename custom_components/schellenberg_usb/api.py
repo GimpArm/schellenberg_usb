@@ -1252,12 +1252,6 @@ class SchellenbergUsbApi:
                         position_tracking,
                     )
 
-                # Retain the ID-only signal for calibration before an entity exists.
-                async_dispatcher_send(
-                    self.hass,
-                    f"{SIGNAL_DEVICE_EVENT}_{normalized_device_id}",
-                    normalized_command,
-                )
                 if registration is not None:
                     async_dispatcher_send(
                         self.hass,
@@ -1267,8 +1261,8 @@ class SchellenbergUsbApi:
                     )
                 # Also broadcast on the capture-wide signal while a status-
                 # frame capture window is open, independent of
-                # normalized_device_id/normalized_device_enum: the ID-only
-                # signal above only reaches a calibration/teach flow whose
+                # normalized_device_id/normalized_device_enum: the signal
+                # above only reaches a calibration/teach flow whose
                 # selected device's command/pairing identity happens to
                 # equal the identity this frame itself carries. Those two
                 # can genuinely differ for one physical device (see
