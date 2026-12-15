@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import issue_registry
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.util import dt as dt_util
 
@@ -37,6 +38,7 @@ from custom_components.schellenberg_usb.const import (
     CMD_STOP,
     CMD_TRANSMIT,
     CMD_UP,
+    DOMAIN,
     MOVE_COMMAND_RESEND_DELAY_SECONDS,
     PAIRING_DEVICE_ENUM_START,
     SIGNAL_DEVICE_EVENT,
@@ -2703,6 +2705,9 @@ async def test_priority_lock_two_priority_waiters_stay_fifo_among_themselves() -
 
 
 async def test_priority_lock_async_context_manager() -> None:
+    """`async with lock` must itself acquire and release: `locked()` reports
+    True while the block is entered and False again once it exits normally.
+    """
     lock = api_module._PriorityLock()
     async with lock:
         assert lock.locked() is True
@@ -3488,6 +3493,25 @@ def test_initialize_next_device_enum_never_reissues_an_enum_from_an_abandoned_pa
 
     assert second_issued != first_issued
     assert int(second_issued, 16) == int(first_issued, 16) + 1
+
+
+def test_register_entity_status_identity_collision_raises_a_repair_issue(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """A reassigned status identity now also raises a repair issue."""
+    connected_api.register_entity("AAAAAA", "10", "Living Room Blind")
+
+    connected_api.register_entity("AAAAAA", "10", "Bedroom Blind")
+
+    issue = issue_registry.async_get(connected_api.hass).async_get_issue(
+        DOMAIN, "status_identity_collision_AAAAAA_10"
+    )
+    assert issue is not None
+    assert issue.translation_placeholders == {
+        "identity": "AAAAAA/10",
+        "previous_entity": "Living Room Blind",
+        "new_entity": "Bedroom Blind",
+    }
 
 
 def test_initialize_next_device_enum_resumes_from_whichever_is_higher(

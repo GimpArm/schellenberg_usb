@@ -2612,18 +2612,19 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
 
             # The command identity check above has no equivalent for the
             # primary status identity: _register_status_identity() in
-            # api.py silently reassigns a status identity from one entity
-            # to another at runtime (only a _LOGGER.warning, no UI error, no
-            # repair issue - this integration never uses HA's issue
-            # registry), so two subentries could otherwise end up listening
-            # for the same device_id/enum with no indication anywhere in
-            # the UI, and whichever registers last steals the other's
-            # position-tracking frames. A candidate whose own status source
-            # is STATUS_IDENTITY_SOURCE_UNKNOWN is skipped: it has no real,
-            # confirmed status identity to collide with (see the matching
-            # STATUS_IDENTITY_SOURCE_UNKNOWN check this function already
-            # does above when pre-filling this same subentry's own display
-            # value) - treating its defaulted-to-command fallback as a real
+            # api.py reassigns a status identity from one entity to
+            # another at runtime (now raising a repair issue too, but only
+            # once the reload after this config flow actually runs), so
+            # two subentries could otherwise be created sharing the same
+            # device_id/enum with no error shown *here*, and whichever
+            # registers last steals the other's position-tracking frames
+            # until that repair issue is noticed. A candidate whose own
+            # status source is STATUS_IDENTITY_SOURCE_UNKNOWN is skipped:
+            # it has no real, confirmed status identity to collide with
+            # (see the matching STATUS_IDENTITY_SOURCE_UNKNOWN check this
+            # function already does above when pre-filling this same
+            # subentry's own display value) - treating its
+            # defaulted-to-command fallback as a real
             # identity here would produce false-positive collisions against
             # perfectly normal setups where a *different* blind's status
             # identity legitimately equals its own command identity. Only

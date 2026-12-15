@@ -320,5 +320,11 @@
       "name": "Commande de test de volet",
       "description": "Envoie ouverture, fermeture ou arrêt à une énumération d'appareil sans créer de volet."
     }
+  },
+  "issues": {
+    "status_identity_collision": {
+      "title": "Deux volets partagent une même identité de statut",
+      "description": "L'identité de statut {identity} vient d'être réattribuée de « {previous_entity} » à « {new_entity} » - seul « {new_entity} » continuera de recevoir les mises à jour de position. Attribuez des ID/énumérations d'appareil distincts aux deux volets, ou relancez l'appairage/la calibration de l'un d'eux."
+    }
   }
 }

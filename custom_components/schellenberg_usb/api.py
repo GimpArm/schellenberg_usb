@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import serialx
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
@@ -30,6 +31,7 @@ from .const import (
     CMD_TRANSMIT,
     CMD_UP,
     CMD_VERIFY,
+    DOMAIN,
     MOVE_COMMAND_EXTRA_RESENDS,
     MOVE_COMMAND_RESEND_DELAY_SECONDS,
     PAIRING_DEVICE_ENUM_START,
@@ -2065,6 +2067,26 @@ class SchellenbergUsbApi:
         if active:
             self._move_cancel_requested.setdefault(identity, set()).update(active)
 
+    def _release_move_call_token(
+        self, identity: tuple[str, str], move_call_token: object
+    ) -> None:
+        """Drop this call's token from _moves_in_progress/_move_cancel_requested.
+
+        Pops the identity entirely once its set is empty, so neither dict
+        accumulates stale entries for a device/channel pair with nothing
+        genuinely in flight any more.
+        """
+        still_in_progress = self._moves_in_progress.get(identity)
+        if still_in_progress is not None:
+            still_in_progress.discard(move_call_token)
+            if not still_in_progress:
+                self._moves_in_progress.pop(identity, None)
+        still_cancelled = self._move_cancel_requested.get(identity)
+        if still_cancelled is not None:
+            still_cancelled.discard(move_call_token)
+            if not still_cancelled:
+                self._move_cancel_requested.pop(identity, None)
+
     async def control_blind_with_retry(
         self,
         device_enum: str,
@@ -2335,19 +2357,6 @@ class SchellenbergUsbApi:
                 # brief pause send_command()'s own retry uses.
                 await asyncio.sleep(0.1)
         finally:
-            # Discard only this call's own token, not every token this
-            # identity has - see _moves_in_progress's own comment in
-            # __init__ for why identity, not just a count, is what this
-            # needs. Popping the identity entirely once its set is empty
-            # keeps this dict from accumulating stale, empty entries for
-            # device/channel pairs with nothing genuinely in flight any
-            # more; the same discard-then-pop-if-empty applies to this
-            # call's own token in _move_cancel_requested, so a sibling call
-            # still genuinely in flight for this same identity keeps
-            # seeing its own cancellation for as long as it is itself
-            # still live, with no regard for whether this call's own token
-            # happened to be cancelled too.
-            #
             # Skipped whenever resend_task_spawned is True: the detached
             # _send_move_resends_and_cleanup() task spawned above owns
             # this exact same cleanup for this exact same token in that
@@ -2360,16 +2369,7 @@ class SchellenbergUsbApi:
             # would silently replace this method's own `return True`/
             # `return False` with `return None`.)
             if not resend_task_spawned:
-                still_in_progress = self._moves_in_progress.get(identity)
-                if still_in_progress is not None:
-                    still_in_progress.discard(move_call_token)
-                    if not still_in_progress:
-                        self._moves_in_progress.pop(identity, None)
-                still_cancelled = self._move_cancel_requested.get(identity)
-                if still_cancelled is not None:
-                    still_cancelled.discard(move_call_token)
-                    if not still_cancelled:
-                        self._move_cancel_requested.pop(identity, None)
+                self._release_move_call_token(identity, move_call_token)
 
     async def _send_move_resends_and_cleanup(
         self,
@@ -2510,16 +2510,7 @@ class SchellenbergUsbApi:
                     device_enum, action, device_id=device_id, source=source
                 )
         finally:
-            still_in_progress = self._moves_in_progress.get(identity)
-            if still_in_progress is not None:
-                still_in_progress.discard(move_call_token)
-                if not still_in_progress:
-                    self._moves_in_progress.pop(identity, None)
-            still_cancelled = self._move_cancel_requested.get(identity)
-            if still_cancelled is not None:
-                still_cancelled.discard(move_call_token)
-                if not still_cancelled:
-                    self._move_cancel_requested.pop(identity, None)
+            self._release_move_call_token(identity, move_call_token)
 
     async def control_blind_stop(
         self,
@@ -2835,16 +2826,7 @@ class SchellenbergUsbApi:
                     device_enum, CMD_STOP, device_id=device_id, source=source
                 )
         finally:
-            still_in_progress = self._moves_in_progress.get(identity)
-            if still_in_progress is not None:
-                still_in_progress.discard(move_call_token)
-                if not still_in_progress:
-                    self._moves_in_progress.pop(identity, None)
-            still_cancelled = self._move_cancel_requested.get(identity)
-            if still_cancelled is not None:
-                still_cancelled.discard(move_call_token)
-                if not still_cancelled:
-                    self._move_cancel_requested.pop(identity, None)
+            self._release_move_call_token(identity, move_call_token)
 
     async def control_blind_exclusive(
         self,
@@ -2999,6 +2981,21 @@ class SchellenbergUsbApi:
                 identity[1],
                 existing.entity_name,
                 entity_name,
+            )
+            # Was previously silent beyond this log line - see the removed
+            # comment this once pointed at in config_flow.py.
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                f"status_identity_collision_{identity[0]}_{identity[1]}",
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="status_identity_collision",
+                translation_placeholders={
+                    "identity": f"{identity[0]}/{identity[1]}",
+                    "previous_entity": existing.entity_name,
+                    "new_entity": entity_name,
+                },
             )
         self._registered_entity_keys[identity] = _StatusIdentityRegistration(
             entity_name=entity_name,

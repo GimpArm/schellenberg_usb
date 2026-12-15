@@ -320,5 +320,11 @@
       "name": "Comando de prueba de persiana",
       "description": "Envía abrir, cerrar o detener a un enum de dispositivo sin crear una persiana."
     }
+  },
+  "issues": {
+    "status_identity_collision": {
+      "title": "Dos persianas comparten una identidad de estado",
+      "description": "La identidad de estado {identity} acaba de reasignarse de \"{previous_entity}\" a \"{new_entity}\" - solo \"{new_entity}\" seguirá recibiendo actualizaciones de posición. Asigna IDs/enums de dispositivo distintos a las dos persianas, o repite el emparejamiento/calibración de una de ellas."
+    }
   }
 }

@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.9.0
+
+One new feature and three small cleanups found by a dedicated review of the integration after v1.8.1: a Home Assistant repair issue for a previously invisible status-identity collision, plus three internal refactors with no behavior change.
+
+* **Two blinds silently sharing one status identity had zero indication anywhere in the UI that it had happened.** `api.py`'s `_register_status_identity()` already detected this at runtime - whichever subentry registers last steals the other's position-tracking frames - but only ever logged a `_LOGGER.warning`, never surfaced anywhere a person would actually see it (see `config_flow.py`'s own, now-corrected comment on this). It now also raises a Home Assistant repair issue (`homeassistant.helpers.issue_registry`), naming the two colliding entities, so the person sees it under Settings → Repairs instead of only in the log. Covered by one new `tests/test_api.py` case confirming the issue is raised with the right identity/entity placeholders; translated in all four languages (`strings.json`, `translations/{en,de,es,fr}.json`).
+
+* **Deduplicated a 10-line move-token cleanup block that appeared identically three times in `api.py`** (`control_blind_with_retry`, `_send_move_resends_and_cleanup`, `_send_stop_resends_and_cleanup`), each releasing a move call's token from `_moves_in_progress`/`_move_cancel_requested`. Extracted into one private `_release_move_call_token()` helper; no behavior change, existing tests already cover it through all three call sites.
+
+* **Deduplicated the hub's `DeviceInfo` construction**, identical in `sensor.py` and `switch.py`, into a new shared `entity_helpers.hub_device_info()`.
+
+* **Fixed `pyproject.toml`'s `version` field**, left at `v1.7.0` from that release onward, because neither v1.8.0 nor v1.8.1 bumped it alongside `manifest.json`; purely cosmetic (nothing reads it), now `v1.9.0` on both files.
+
 ## v1.8.1
 
 One fix and one dead-code removal: a fourth, previously-overlooked spot in the same device_id/enum identity family v1.8.0 fixed three of, found by a dedicated review of every remaining place in the integration that still compares or stores identity by bare device_id, plus a signal send a follow-up review found had become unreachable as a side effect of that same v1.8.0 fix.
