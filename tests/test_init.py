@@ -505,8 +505,8 @@ async def test_async_setup_entry_reassigns_a_device_found_on_the_wrong_subentry(
     """A hub device that already exists but sits on the wrong subentry (no
     subentry at all, here - e.g. left over from a recreated hub subentry)
     must be moved onto the current hub subentry, not duplicated or left
-    behind. This is the branch a real past bug used to crash on (see the
-    NOTE comment above the lookup in __init__.py).
+    behind. This is the branch a real past bug used to crash on (see
+    device_registry_compat.py's own module docstring for that history).
     """
     monkeypatch.setattr(SchellenbergUsbApi, "connect", AsyncMock())
     monkeypatch.setattr(

@@ -6,20 +6,16 @@ import logging
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .api import SchellenbergUsbApi
 from .const import (
-    DOMAIN,
     SIGNAL_STICK_STATUS_UPDATED,
     SUBENTRY_TYPE_HUB,
     SchellenbergConfigEntry,
 )
-from .runtime_translation_text import (
-    runtime_translation_text as _runtime_translation_text,
-)
+from .entity_helpers import hub_device_info
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -75,13 +71,7 @@ class SchellenbergBaseSensor(SensorEntity):
         either way.
         """
         self.api = api
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name="Schellenberg USB Stick",
-            manufacturer="Schellenberg",
-            model=_runtime_translation_text(hass, "device_model"),
-            sw_version=api.device_version,
-        )
+        self._attr_device_info = hub_device_info(api, entry, hass)
 
     @property
     def available(self) -> bool:
