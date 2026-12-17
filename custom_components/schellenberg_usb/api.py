@@ -39,6 +39,7 @@ from .const import (
     SIGNAL_DEVICE_EVENT,
     SIGNAL_DEVICE_EVENT_CAPTURE,
     SIGNAL_MANUAL_POSITION_SYNC,
+    SIGNAL_MOTOR_POSITION,
     SIGNAL_STICK_STATUS_UPDATED,
     STATUS_DISCOVERY_TIMEOUT,
     STATUS_FRAME_CAPTURE_STALE_TIMEOUT_SECONDS,
@@ -346,6 +347,32 @@ def _resolve_status_command(message: str) -> str:
     if fallback in _KNOWN_STATUS_COMMAND_BYTES:
         return fallback
     return primary
+
+
+def parse_motor_position_frame(message: str) -> tuple[int, str] | None:
+    """Validate an ``sl`` position frame and return ``(position, direction)``.
+
+    Layout: ``sl`` + 4 hex prefix + 6 hex device ID + flag (60/61) + position
+    (hex, 0 = fully open, 100 = fully closed) + direction (00 stopped,
+    01 opening, 02 closing) + ``00`` + trailing byte. The trailing byte varies
+    between otherwise identical frames and is not a checksum, so the frame is
+    validated by structure only. Returns None for anything else.
+    """
+    if (
+        len(message) != 22
+        or not message.startswith("sl")
+        or message[12:14] not in ("60", "61")
+        or message[16:18] not in ("00", "01", "02")
+        or message[18:20] != "00"
+    ):
+        return None
+    try:
+        position = int(message[14:16], 16)
+    except ValueError:
+        return None
+    if not 0 <= position <= 100:
+        return None
+    return position, message[16:18]
 
 
 def _normalize_protocol_enum(value: object) -> str:
@@ -1078,6 +1105,16 @@ class SchellenbergUsbApi:
                 "Pairing mode active: %s",
                 self._pairing_future is not None and not self._pairing_future.done(),
             )
+
+            # Position reports are forwarded to the matching cover; see
+            # docs/motor-position.md.
+            motor_report = parse_motor_position_frame(message)
+            if motor_report is not None:
+                async_dispatcher_send(
+                    self.hass,
+                    f"{SIGNAL_MOTOR_POSITION}_{device_id}",
+                    *motor_report,
+                )
 
             # If we're in pairing mode, accept ANY device response
             # because the user is explicitly trying to pair RIGHT NOW

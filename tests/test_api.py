@@ -43,6 +43,7 @@ from custom_components.schellenberg_usb.const import (
     PAIRING_DEVICE_ENUM_START,
     SIGNAL_DEVICE_EVENT,
     SIGNAL_DEVICE_EVENT_CAPTURE,
+    SIGNAL_MOTOR_POSITION,
     STATUS_FRAME_CAPTURE_STALE_TIMEOUT_SECONDS,
     STOP_COMMAND_RESEND_DELAY_SECONDS,
 )
@@ -4316,3 +4317,78 @@ def test_data_received_cap_is_measured_after_draining_complete_lines() -> None:
 
     assert received == ["t1", "t0"]
     assert protocol.buffer == "ss10ABCDEF0000"
+
+
+# ---------------------------------------------------------------------------
+# "sl" motor position frames
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("frame", "expected"),
+    [
+        ("sl3EBC9D953C60000000C0", (0, "00")),
+        ("sl3EBC9D953C603F0000B5", (63, "00")),
+        ("sl3EBC9D953C61640000BD", (100, "00")),
+        ("sl3EBC9D953C60320100BE", (50, "01")),
+        ("sl3EBC9D953C60320200BE", (50, "02")),
+    ],
+)
+def test_parse_motor_position_frame_accepts_valid_frames(
+    frame: str, expected: tuple[int, str]
+) -> None:
+    assert api_module.parse_motor_position_frame(frame) == expected
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        "sl3EBC9D953C60000000",  # too short
+        "sl3EBC9D953C60000000C0FF",  # too long
+        "ss3EBC9D953C60000000C0",  # wrong prefix
+        "sl3EBC9D953C62000000C0",  # unknown flag
+        "sl3EBC9D953C60650000C0",  # position 101
+        "sl3EBC9D953C60FF0000C0",  # position 255
+        "sl3EBC9D953C60ZZ0000C0",  # not hex
+        "sl3EBC9D953C60000300C0",  # unknown direction
+        "sl3EBC9D953C60000001C0",  # fixed byte not 00
+    ],
+)
+def test_parse_motor_position_frame_rejects_malformed_frames(frame: str) -> None:
+    assert api_module.parse_motor_position_frame(frame) is None
+
+
+async def test_handle_message_sl_position_frame_dispatches_to_the_device(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    received: list[tuple[int, str]] = []
+
+    @callback
+    def _on_position(position: int, direction: str) -> None:
+        received.append((position, direction))
+
+    async_dispatcher_connect(
+        connected_api.hass, f"{SIGNAL_MOTOR_POSITION}_9D953C", _on_position
+    )
+
+    connected_api._handle_message("sl3EBC9D953C603F0000B5")
+
+    assert received == [(63, "00")]
+
+
+async def test_handle_message_sl_frame_with_invalid_position_is_not_dispatched(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    received: list[tuple[int, str]] = []
+
+    @callback
+    def _on_position(position: int, direction: str) -> None:
+        received.append((position, direction))
+
+    async_dispatcher_connect(
+        connected_api.hass, f"{SIGNAL_MOTOR_POSITION}_9D953C", _on_position
+    )
+
+    connected_api._handle_message("sl3EBC9D953C60FF0000B5")
+
+    assert received == []
