@@ -6287,3 +6287,83 @@ async def test_will_remove_from_hass_cancels_this_devices_in_flight_move(
 
     api.cancel_pending_move.assert_called_once_with("ABCDEF", "10")
     assert call_order == ["cancel_pending_move", "_async_shutdown_position_tracking"]
+
+
+# ---------------------------------------------------------------------------
+# Motor-reported position ("sl" frames)
+# ---------------------------------------------------------------------------
+
+
+async def test_handle_motor_position_applies_the_reported_position_when_stopped(
+    hass: HomeAssistant,
+) -> None:
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 62
+
+    cover._handle_motor_position(37, "00")
+
+    # Motor reports 0 = fully open, Home Assistant uses 100 = fully open.
+    assert cover._attr_current_cover_position == 63
+    assert cover._attr_is_closed is False
+    assert cover._position_confirmed_since_restart is True
+    assert cover.extra_state_attributes["position_source"] == "motor"
+    assert cover.extra_state_attributes["motor_report_time"] is not None
+    cover._stop_position_tracking.assert_called_once_with()
+
+
+async def test_handle_motor_position_records_the_distinct_status(
+    hass: HomeAssistant,
+) -> None:
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._record_position_update = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 10
+
+    cover._handle_motor_position(0, "00")
+
+    assert cover._record_position_update.call_args.kwargs["status"] == (
+        "confirmed via sl frame"
+    )
+    assert cover._attr_current_cover_position == 100
+
+
+async def test_handle_motor_position_ignores_reports_while_the_motor_moves(
+    hass: HomeAssistant,
+) -> None:
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._attr_current_cover_position = 40
+
+    cover._handle_motor_position(80, "02")
+
+    assert cover._attr_current_cover_position == 40
+    assert cover.extra_state_attributes["position_source"] == "estimated"
+
+
+async def test_handle_motor_position_ignores_stopped_report_during_own_move(
+    hass: HomeAssistant,
+) -> None:
+    """The time-based estimate stays in charge while this cover is moving."""
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 40
+
+    cover._handle_motor_position(80, "00")
+
+    assert cover._attr_current_cover_position == 40
+    assert cover.extra_state_attributes["position_source"] == "estimated"
+
+
+async def test_extra_state_attributes_default_to_estimated(
+    hass: HomeAssistant,
+) -> None:
+    cover = _build_cover(hass, MagicMock())
+
+    assert cover.extra_state_attributes == {
+        "position_source": "estimated",
+        "motor_report_time": None,
+    }

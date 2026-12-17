@@ -134,6 +134,8 @@ SIGNAL_DEVICE_EVENT_CAPTURE = f"{DOMAIN}_device_event_capture"
 SIGNAL_STICK_STATUS_UPDATED = f"{DOMAIN}_stick_status_updated"
 SIGNAL_CALIBRATION_COMPLETED = f"{DOMAIN}_calibration_completed"
 SIGNAL_MANUAL_POSITION_SYNC = f"{DOMAIN}_manual_position_sync"
+# Motor-reported position ("sl" frames), suffixed with the status device_id.
+SIGNAL_MOTOR_POSITION = f"{DOMAIN}_motor_position"
 
 
 # Services

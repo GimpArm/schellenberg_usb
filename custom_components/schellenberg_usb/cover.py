@@ -22,6 +22,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util import dt as dt_util
 
 from .api import SchellenbergUsbApi, StopOutcome
 from .blind_id import normalize_blind_id
@@ -59,6 +60,7 @@ from .const import (
     SIGNAL_CALIBRATION_COMPLETED,
     SIGNAL_DEVICE_EVENT,
     SIGNAL_MANUAL_POSITION_SYNC,
+    SIGNAL_MOTOR_POSITION,
     SIGNAL_STICK_STATUS_UPDATED,
     STATUS_IDENTITY_SOURCE_UNKNOWN,
     STOP_COMMAND_EXTRA_RESENDS,
@@ -335,10 +337,11 @@ async def async_setup_entry(
 class SchellenbergCover(CoverEntity, RestoreEntity):
     """Representation of a single Schellenberg-controlled roller shutter/blind.
 
-    Position is not reported by the hardware in real time: it is estimated
-    from elapsed time against a calibrated (or default) travel time, and
-    resynchronized whenever a status broadcast, manual sync, or calibration
-    event provides a more authoritative data point.
+    While moving, the position is estimated from elapsed time against a
+    calibrated (or default) travel time. Once a motor that sends "sl"
+    position frames comes to rest, its own reported position replaces the
+    estimate; status broadcasts, manual sync, and calibration events also
+    resynchronize it.
     """
 
     _attr_has_entity_name = True
@@ -424,6 +427,8 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._attr_is_opening = False
         self._attr_is_closing = False
         self._attr_current_cover_position: int | None = None
+        self._motor_position_confirmed = False
+        self._motor_report_time: str | None = None
 
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, device_id)},
@@ -736,6 +741,15 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                 )
             )
 
+        if self._status_device_id is not None:
+            self.async_on_remove(
+                async_dispatcher_connect(
+                    self.hass,
+                    f"{SIGNAL_MOTOR_POSITION}_{self._status_device_id.upper()}",
+                    self._handle_motor_position,
+                )
+            )
+
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
@@ -849,6 +863,64 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         """Refresh entity state when the hub's overall status changes."""
         self.async_write_ha_state()
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Tell whether the last position came from the motor or an estimate."""
+        return {
+            "position_source": (
+                "motor" if self._motor_position_confirmed else "estimated"
+            ),
+            "motor_report_time": self._motor_report_time,
+        }
+
+    @callback
+    def _handle_motor_position(self, motor_position: int, direction: str) -> None:
+        """Apply a position reported by the motor while it is stopped.
+
+        Reports sent while the motor moves are ignored; the time-based estimate
+        stays in charge until the motor reports standing still.
+        """
+        if direction != "00":
+            return
+        if self._attr_is_opening or self._attr_is_closing:
+            return
+        new_position = 100 - max(0, min(100, int(motor_position)))
+        previous_position = self._attr_current_cover_position
+        self._motor_position_confirmed = True
+        self._motor_report_time = dt_util.now().isoformat(timespec="seconds")
+        if previous_position == new_position:
+            self.async_write_ha_state()
+            return
+        self._stop_position_tracking()
+        self._attr_current_cover_position = new_position
+        self._attr_is_closed = new_position == 0
+        self._attr_is_opening = False
+        self._attr_is_closing = False
+        self._move_start_time = None
+        self._move_start_position = None
+        self._target_position = None
+        self._position_tracking_is_guessed = False
+        self._position_update_source = "motor position report"
+        self._position_source_kind = "motor report"
+        self._position_confirmed_since_restart = True
+        self._full_travel_resync_direction = None
+        self._record_position_update(
+            source=self._position_update_source,
+            direction="idle",
+            previous_position=previous_position,
+            new_position=new_position,
+            status="confirmed via sl frame",
+            durable=False,
+        )
+        _LOGGER.info(
+            "Motor position report applied cover=%s previous_position=%s "
+            "new_position=%d",
+            self._device_name,
+            previous_position,
+            new_position,
+        )
+        self.async_write_ha_state()
+
     @callback
     def _handle_manual_position_sync(self, position: int) -> None:
         """Apply a position manually confirmed via Developer Tools."""
@@ -944,7 +1016,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self.async_write_ha_state()
 
     async def _async_handle_hass_stop(self, _event: Event) -> None:
-        """Freeze the estimated position before Home Assistant shuts down."""
+        """Freeze the tracked position before Home Assistant shuts down."""
         await self._async_shutdown_position_tracking("Home Assistant stopping")
 
     async def _async_shutdown_position_tracking(self, reason: str) -> None:
@@ -1451,7 +1523,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         return task is not None and not task.done() and not task.cancelling()
 
     def _start_position_tracking(self) -> None:
-        """Start the background loop that estimates position while moving."""
+        """Start the background loop that tracks position while moving."""
         existing_task = self._position_update_task
         if self._has_live_position_tracking():
             return
@@ -1643,7 +1715,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         )
 
     async def _async_position_update_loop(self) -> None:
-        """Poll and estimate position every 0.2s while the cover is moving.
+        """Poll and update the estimated position every 0.2s while moving.
 
         The auto-stop-at-target branch below sends its own control_blind_
         stop() once the elapsed-time estimate reaches an intermediate
@@ -2130,7 +2202,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                 self._position_update_task = None
 
     def _update_position(self, *, as_of: float | None = None) -> bool:
-        """Recompute the estimated current position from elapsed travel time.
+        """Recompute the current position estimate from elapsed travel time.
 
         as_of overrides what "now" means for this one call, as a
         time.monotonic()-comparable value; every caller but one omits it
@@ -2524,7 +2596,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self.async_write_ha_state()
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
-        """Stop the cover, freezing the estimated position once it lands.
+        """Stop the cover, freezing the tracked position once it lands.
 
         Sent via control_blind_stop(), which falls back to a plain
         control_blind() write if its own brief serialization cannot be had
