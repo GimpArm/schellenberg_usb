@@ -320,5 +320,11 @@
       "name": "Test blind command",
       "description": "Send open, close, or stop to a device enum without creating a cover."
     }
+  },
+  "issues": {
+    "status_identity_collision": {
+      "title": "Two blinds are sharing one status identity",
+      "description": "Status identity {identity} was just reassigned from \"{previous_entity}\" to \"{new_entity}\" - only \"{new_entity}\" will keep receiving position updates. Give the two blinds distinct device IDs/enums, or re-run pairing/calibration for one of them."
+    }
   }
 }

@@ -104,8 +104,8 @@ def test_timeout_relationships() -> None:
 def test_resend_delay_constants() -> None:
     """How long control_blind_with_retry()/control_blind_stop() (api.py)
     wait after their own primary, accepted write before firing each extra
-    resend - see either constant's own comment in const.py for why both
-    are kept equal.
+    resend - see MOVE_COMMAND_RESEND_DELAY_SECONDS's own comment in const.py
+    for why both are kept equal.
     """
     assert MOVE_COMMAND_RESEND_DELAY_SECONDS == 0.9
     assert STOP_COMMAND_RESEND_DELAY_SECONDS == 0.9

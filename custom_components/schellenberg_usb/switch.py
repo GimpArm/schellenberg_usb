@@ -8,7 +8,6 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -20,6 +19,7 @@ from .const import (
     SUBENTRY_TYPE_HUB,
     SchellenbergConfigEntry,
 )
+from .entity_helpers import hub_device_info
 from .runtime_translation_text import (
     runtime_translation_text as _runtime_translation_text,
 )
@@ -75,13 +75,7 @@ class SchellenbergLedSwitch(RestoreEntity, SwitchEntity):
         """
         self.api = api
         self._attr_unique_id = f"{entry.entry_id}_led"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},  # Hub device identifier
-            name="Schellenberg USB Stick",
-            manufacturer="Schellenberg",
-            model=_runtime_translation_text(hass, "device_model"),
-            sw_version=api.device_version,
-        )
+        self._attr_device_info = hub_device_info(api, entry, hass)
         self._is_on = False
         self._was_available = False
 

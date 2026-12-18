@@ -1,8 +1,8 @@
 # Schellenberg USB for Home Assistant
 
-[![GitHub Release](https://img.shields.io/github/release/Freedreams93/schellenberg_usb.svg?color=red)](https://github.com/Freedreams93/schellenberg_usb/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Freedreams93/schellenberg_usb/blob/main/LICENSE)
-![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/Freedreams93/schellenberg_usb/build-test.yaml?color=orange)
+[![GitHub Release](https://img.shields.io/github/release/GimpArm/schellenberg_usb.svg?color=red)](https://github.com/GimpArm/schellenberg_usb/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/GimpArm/schellenberg_usb/blob/main/LICENSE)
+![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/GimpArm/schellenberg_usb/build-test.yaml?color=orange)
 
 Control Schellenberg RF shutters and blinds in Home Assistant with a Schellenberg
 USB FunkStick.

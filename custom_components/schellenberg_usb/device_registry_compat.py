@@ -2,9 +2,8 @@
 
 ``dr.async_get_device_id_by_identifier`` never existed in Home Assistant -
 calling it raised AttributeError, which used to crash ``async_setup_entry``
-on every attempt (see the NOTE in __init__.py and cover.py). These helpers
-centralize the correct calls instead of leaving each call site to get the
-device-registry API right on its own.
+on every attempt. These helpers centralize the correct calls instead of
+leaving each call site to get the device-registry API right on its own.
 
 As of Home Assistant Core 2026.9, ``async_get_device_by_identifier`` exists
 as a stable, released config-entry-scoped device lookup.

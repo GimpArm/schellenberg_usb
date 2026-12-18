@@ -320,5 +320,11 @@
       "name": "Rollladen-Testbefehl",
       "description": "Sendet Auf, Zu oder Stopp an eine Geräte-Enum, ohne einen Rollladen anzulegen."
     }
+  },
+  "issues": {
+    "status_identity_collision": {
+      "title": "Zwei Rollläden teilen sich eine Status-Identität",
+      "description": "Die Status-Identität {identity} wurde gerade von „{previous_entity}“ auf „{new_entity}“ umgestellt - nur „{new_entity}“ bekommt weiterhin Positions-Updates. Gib den beiden Rollläden unterschiedliche Geräte-IDs/Enums, oder führe die Kopplung/Kalibrierung für einen davon erneut durch."
+    }
   }
 }

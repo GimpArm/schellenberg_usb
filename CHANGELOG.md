@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.10.0
+
+* **New feature: covers take the real position reported by the motor.** Motors send their own position in `sl` frames (`sl` + prefix + device ID + flag + position + direction + `00` + trailing byte), which `api.py` previously dropped outside pairing. A new `parse_motor_position_frame()` validates the frame by structure only (exact 22-character length, flag `60`/`61`, direction `00`/`01`/`02`, fixed `00` byte, position `0`-`100`) and forwards valid ones on the new `SIGNAL_MOTOR_POSITION_<device_id>` signal. The trailing byte is not treated as a checksum: it varies by +-1 between identical frames, which looks like a signal strength value (see [issue #113](https://github.com/GimpArm/schellenberg_usb/issues/113)). Details in `docs/motor-position.md`.
+
+  `cover.py`'s new `_handle_motor_position()` applies a report only when the motor reports standing still (direction `00`) and the cover itself is not moving; the time-based estimate stays the fallback for everything else, including lost frames. The motor scale (0 = open) is converted to Home Assistant's (100 = open).
+
+* **Status and diagnostics now tell the source apart.** Position updates from a motor report are recorded with the new status `confirmed via sl frame` instead of collapsing into `estimated`, and the cover has two new state attributes: `position_source` (`motor` or `estimated`) and `motor_report_time`.
+
+* **Docstrings describing position as purely time-estimated were updated** in `cover.py` (class docstring, `_update_position()`, the position-tracking loop and its starter, the Home Assistant stop handler and `async_stop_cover()`).
+
+* **Tests:** `tests/test_api.py` covers the frame parser (valid and malformed frames) and the dispatch; `tests/test_cover.py` covers applying a report, the new status, ignoring reports while moving, and the new attributes.
+
+
+## v1.9.0
+
+One new feature and three small cleanups found by a dedicated review of the integration after v1.8.1: a Home Assistant repair issue for a previously invisible status-identity collision, plus three internal refactors with no behavior change.
+
+* **Two blinds silently sharing one status identity had zero indication anywhere in the UI that it had happened.** `api.py`'s `_register_status_identity()` already detected this at runtime - whichever subentry registers last steals the other's position-tracking frames - but only ever logged a `_LOGGER.warning`, never surfaced anywhere a person would actually see it (see `config_flow.py`'s own, now-corrected comment on this). It now also raises a Home Assistant repair issue (`homeassistant.helpers.issue_registry`), naming the two colliding entities, so the person sees it under Settings → Repairs instead of only in the log. Covered by one new `tests/test_api.py` case confirming the issue is raised with the right identity/entity placeholders; translated in all four languages (`strings.json`, `translations/{en,de,es,fr}.json`).
+
+* **Deduplicated a 10-line move-token cleanup block that appeared identically three times in `api.py`** (`control_blind_with_retry`, `_send_move_resends_and_cleanup`, `_send_stop_resends_and_cleanup`), each releasing a move call's token from `_moves_in_progress`/`_move_cancel_requested`. Extracted into one private `_release_move_call_token()` helper; no behavior change, existing tests already cover it through all three call sites.
+
+* **Deduplicated the hub's `DeviceInfo` construction**, identical in `sensor.py` and `switch.py`, into a new shared `entity_helpers.hub_device_info()`.
+
+* **Fixed `pyproject.toml`'s `version` field**, left at `v1.7.0` from that release onward, because neither v1.8.0 nor v1.8.1 bumped it alongside `manifest.json`; purely cosmetic (nothing reads it), now `v1.9.0` on both files.
+
 ## v1.8.1
 
 One fix and one dead-code removal: a fourth, previously-overlooked spot in the same device_id/enum identity family v1.8.0 fixed three of, found by a dedicated review of every remaining place in the integration that still compares or stores identity by bare device_id, plus a signal send a follow-up review found had become unreachable as a side effect of that same v1.8.0 fix.

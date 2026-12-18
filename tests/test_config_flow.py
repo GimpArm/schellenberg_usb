@@ -2555,6 +2555,10 @@ async def test_discover_status_finding_nothing_keeps_the_existing_identity(
 async def test_edit_updates_an_existing_blind(
     hass: HomeAssistant, connected_api: SchellenbergUsbApi
 ) -> None:
+    """Submitting the "edit" form with a new name and new open/close times
+    updates the blind subentry's title and persists the new CONF_OPEN_TIME,
+    confirmed via the reconfigure_successful abort.
+    """
     entry = _build_hub_entry(hass, connected_api)
     blind = _add_existing_blind(hass, entry)
     result = await _start_reconfigure_flow(hass, entry, blind)
@@ -3754,6 +3758,9 @@ async def test_developer_tools_send_raw_command_rejects_an_invalid_payload(
 async def test_developer_tools_reset_stick(
     hass: HomeAssistant, connected_api: SchellenbergUsbApi
 ) -> None:
+    """Choosing "reset_stick" resets and reconnects the stick, then returns
+    to the developer-tools step with a result placeholder confirming it.
+    """
     entry = _build_hub_entry(hass, connected_api)
     blind = _add_existing_blind(hass, entry)
     result = await _start_reconfigure_flow(hass, entry, blind)

@@ -29,6 +29,11 @@ from custom_components.schellenberg_usb.identities import (
 
 
 def test_normalize_status_identity_accepts_and_rejects() -> None:
+    """Accepts a hex device_id/enum pair regardless of case or enum digit
+    count, normalizing to uppercase and a zero-padded 2-digit enum; rejects
+    a malformed device_id (too short or non-hex) by returning None rather
+    than raising.
+    """
     assert normalize_status_identity("5d3e7c", "1") == ("5D3E7C", "01")
     assert normalize_status_identity("5D3E7C", "10") == ("5D3E7C", "10")
     # Too short / not hex -> malformed, must not raise.

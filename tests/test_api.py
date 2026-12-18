@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import issue_registry
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.util import dt as dt_util
 
@@ -37,10 +38,12 @@ from custom_components.schellenberg_usb.const import (
     CMD_STOP,
     CMD_TRANSMIT,
     CMD_UP,
+    DOMAIN,
     MOVE_COMMAND_RESEND_DELAY_SECONDS,
     PAIRING_DEVICE_ENUM_START,
     SIGNAL_DEVICE_EVENT,
     SIGNAL_DEVICE_EVENT_CAPTURE,
+    SIGNAL_MOTOR_POSITION,
     STATUS_FRAME_CAPTURE_STALE_TIMEOUT_SECONDS,
     STOP_COMMAND_RESEND_DELAY_SECONDS,
 )
@@ -2703,6 +2706,9 @@ async def test_priority_lock_two_priority_waiters_stay_fifo_among_themselves() -
 
 
 async def test_priority_lock_async_context_manager() -> None:
+    """`async with lock` must itself acquire and release: `locked()` reports
+    True while the block is entered and False again once it exits normally.
+    """
     lock = api_module._PriorityLock()
     async with lock:
         assert lock.locked() is True
@@ -3488,6 +3494,25 @@ def test_initialize_next_device_enum_never_reissues_an_enum_from_an_abandoned_pa
 
     assert second_issued != first_issued
     assert int(second_issued, 16) == int(first_issued, 16) + 1
+
+
+def test_register_entity_status_identity_collision_raises_a_repair_issue(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """A reassigned status identity now also raises a repair issue."""
+    connected_api.register_entity("AAAAAA", "10", "Living Room Blind")
+
+    connected_api.register_entity("AAAAAA", "10", "Bedroom Blind")
+
+    issue = issue_registry.async_get(connected_api.hass).async_get_issue(
+        DOMAIN, "status_identity_collision_AAAAAA_10"
+    )
+    assert issue is not None
+    assert issue.translation_placeholders == {
+        "identity": "AAAAAA/10",
+        "previous_entity": "Living Room Blind",
+        "new_entity": "Bedroom Blind",
+    }
 
 
 def test_initialize_next_device_enum_resumes_from_whichever_is_higher(
@@ -4292,3 +4317,78 @@ def test_data_received_cap_is_measured_after_draining_complete_lines() -> None:
 
     assert received == ["t1", "t0"]
     assert protocol.buffer == "ss10ABCDEF0000"
+
+
+# ---------------------------------------------------------------------------
+# "sl" motor position frames
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("frame", "expected"),
+    [
+        ("sl3EBC9D953C60000000C0", (0, "00")),
+        ("sl3EBC9D953C603F0000B5", (63, "00")),
+        ("sl3EBC9D953C61640000BD", (100, "00")),
+        ("sl3EBC9D953C60320100BE", (50, "01")),
+        ("sl3EBC9D953C60320200BE", (50, "02")),
+    ],
+)
+def test_parse_motor_position_frame_accepts_valid_frames(
+    frame: str, expected: tuple[int, str]
+) -> None:
+    assert api_module.parse_motor_position_frame(frame) == expected
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        "sl3EBC9D953C60000000",  # too short
+        "sl3EBC9D953C60000000C0FF",  # too long
+        "ss3EBC9D953C60000000C0",  # wrong prefix
+        "sl3EBC9D953C62000000C0",  # unknown flag
+        "sl3EBC9D953C60650000C0",  # position 101
+        "sl3EBC9D953C60FF0000C0",  # position 255
+        "sl3EBC9D953C60ZZ0000C0",  # not hex
+        "sl3EBC9D953C60000300C0",  # unknown direction
+        "sl3EBC9D953C60000001C0",  # fixed byte not 00
+    ],
+)
+def test_parse_motor_position_frame_rejects_malformed_frames(frame: str) -> None:
+    assert api_module.parse_motor_position_frame(frame) is None
+
+
+async def test_handle_message_sl_position_frame_dispatches_to_the_device(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    received: list[tuple[int, str]] = []
+
+    @callback
+    def _on_position(position: int, direction: str) -> None:
+        received.append((position, direction))
+
+    async_dispatcher_connect(
+        connected_api.hass, f"{SIGNAL_MOTOR_POSITION}_9D953C", _on_position
+    )
+
+    connected_api._handle_message("sl3EBC9D953C603F0000B5")
+
+    assert received == [(63, "00")]
+
+
+async def test_handle_message_sl_frame_with_invalid_position_is_not_dispatched(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    received: list[tuple[int, str]] = []
+
+    @callback
+    def _on_position(position: int, direction: str) -> None:
+        received.append((position, direction))
+
+    async_dispatcher_connect(
+        connected_api.hass, f"{SIGNAL_MOTOR_POSITION}_9D953C", _on_position
+    )
+
+    connected_api._handle_message("sl3EBC9D953C60FF0000B5")
+
+    assert received == []
