@@ -134,7 +134,13 @@ SIGNAL_DEVICE_EVENT_CAPTURE = f"{DOMAIN}_device_event_capture"
 SIGNAL_STICK_STATUS_UPDATED = f"{DOMAIN}_stick_status_updated"
 SIGNAL_CALIBRATION_COMPLETED = f"{DOMAIN}_calibration_completed"
 SIGNAL_MANUAL_POSITION_SYNC = f"{DOMAIN}_manual_position_sync"
-# Motor-reported position ("sl" frames), suffixed with the status device_id.
+# Broadcast for a validated "sl" motor position report (see api.py's own
+# parse_motor_position_frame() and cover.py's _handle_motor_position()),
+# keyed by status device_id the same way SIGNAL_MANUAL_POSITION_SYNC is -
+# "sl" frames are a distinct, separate feature from the pairing/list "sl"
+# response api.py already parsed before this (see that frame's own
+# handling, right next to this one) and from "ss" status frames; not
+# every device sends them (see docs/motor-position.md).
 SIGNAL_MOTOR_POSITION = f"{DOMAIN}_motor_position"
 
 

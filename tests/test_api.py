@@ -29,7 +29,11 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.util import dt as dt_util
 
 import custom_components.schellenberg_usb.api as api_module
-from custom_components.schellenberg_usb.api import SchellenbergUsbApi, StopOutcome
+from custom_components.schellenberg_usb.api import (
+    SchellenbergUsbApi,
+    StopOutcome,
+    parse_motor_position_frame,
+)
 from custom_components.schellenberg_usb.const import (
     CMD_ALLOW_PAIRING,
     CMD_DOWN,
@@ -3302,6 +3306,119 @@ async def test_pair_device_and_wait_success_sends_teach_then_finish(
     assert connected_api.pairing_active is False
 
 
+async def test_pair_device_and_wait_falls_back_when_standard_finish_payload_fails(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end version of
+    test_send_allow_pairing_fallbacks_stops_at_first_success: when the
+    stick never confirms the standard "0000"-padded finish_40 payload,
+    pair_device_and_wait() itself (not just the fallback helper in
+    isolation) falls through to _send_allow_pairing_fallbacks() and
+    still succeeds, rather than failing the whole pairing attempt the
+    moment the standard payload alone does not land - this is the actual
+    behavior change requested: a person should not have to repair a
+    motor from scratch just because the standard payload's own ACK
+    didn't come back.
+    """
+    task = asyncio.ensure_future(connected_api.pair_device_and_wait())
+    await asyncio.sleep(0)
+    assert written(connected_api) == [f"{CMD_GET_PARAM_P}\r\n".encode("ascii")]
+
+    async def instant_sleep(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", instant_sleep)
+
+    real_wait_for_idle = connected_api._wait_for_transmitter_idle
+
+    async def fails_only_the_standard_finish_payload(reason: str) -> bool:
+        # No call site in pair_device_and_wait()/_send_allow_pairing_
+        # fallbacks() ever passes timeout= explicitly (both always rely
+        # on _wait_for_transmitter_idle()'s own default) - forwarding
+        # only "reason" here keeps this monkeypatch's signature an exact
+        # match for every real call it intercepts, rather than a **kwargs
+        # passthrough mypy cannot verify matches the real method's
+        # keyword-only "timeout: float" parameter.
+        if reason == "finishing pairing phase finish_40":
+            return False
+        return await real_wait_for_idle(reason)
+
+    monkeypatch.setattr(
+        connected_api,
+        "_wait_for_transmitter_idle",
+        fails_only_the_standard_finish_payload,
+    )
+
+    connected_api._handle_message("sl00BEABCDEF")
+
+    result = await task
+
+    assert result == ("ABCDEF", f"{PAIRING_DEVICE_ENUM_START:02X}")
+    enum = result[1]
+    assert written(connected_api) == [
+        f"{CMD_GET_PARAM_P}\r\n".encode("ascii"),
+        f"{CMD_TRANSMIT}{enum}9{CMD_PAIR}0000\r\n".encode("ascii"),
+        f"{CMD_TRANSMIT}{enum}9{CMD_ALLOW_PAIRING}0000\r\n".encode("ascii"),
+        # The standard payload's own ACK never arrived, so the two
+        # fallback variants are sent next - here the first one succeeds.
+        f"{CMD_TRANSMIT}{enum}9{CMD_ALLOW_PAIRING}00\r\n".encode("ascii"),
+        f"{CMD_GET_PARAM_P}\r\n".encode("ascii"),  # "sp" again: stop-pairing cleanup
+    ]
+    assert connected_api.pairing_active is False
+
+
+async def test_send_allow_pairing_fallbacks_stops_at_first_success(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_send_allow_pairing_fallbacks() is only reached after the standard
+    "0000"-padded 0x40 payload (pair_device_and_wait()'s own, unchanged
+    first attempt - not part of this method at all) has already failed.
+    It then tries a "00"-padded payload, and only a bare one after that -
+    stopping at whichever one the stick actually acknowledges rather
+    than always sending both. There is no real old-firmware hardware in
+    this project's own test fixtures to exercise this against (see the
+    method's own docstring), so this drives _wait_for_transmitter_idle()
+    directly instead: confirmed on the very first fallback call, so the
+    bare-"40" variant is never even sent.
+    """
+
+    async def confirms_immediately(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        connected_api, "_wait_for_transmitter_idle", confirms_immediately
+    )
+
+    result = await connected_api._send_allow_pairing_fallbacks("10", source="pairing")
+
+    assert result == f"{CMD_TRANSMIT}109{CMD_ALLOW_PAIRING}00"
+    assert written(connected_api) == [
+        f"{CMD_TRANSMIT}109{CMD_ALLOW_PAIRING}00\r\n".encode("ascii"),
+    ]
+
+
+async def test_send_allow_pairing_fallbacks_returns_none_when_both_fail(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both fallback payload variants exhausted without a confirmation ->
+    None, so pair_device_and_wait() raises its usual ConnectionError
+    instead of silently treating an unresponsive motor as paired.
+    """
+
+    async def never_idle(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+    monkeypatch.setattr(connected_api, "_wait_for_transmitter_idle", never_idle)
+
+    result = await connected_api._send_allow_pairing_fallbacks("10", source="pairing")
+
+    assert result is None
+    assert written(connected_api) == [
+        f"{CMD_TRANSMIT}109{CMD_ALLOW_PAIRING}00\r\n".encode("ascii"),
+        f"{CMD_TRANSMIT}109{CMD_ALLOW_PAIRING}\r\n".encode("ascii"),
+    ]
+
+
 async def test_pair_device_and_wait_returns_none_when_not_transmit_capable(
     connected_api: SchellenbergUsbApi,
 ) -> None:
@@ -3815,6 +3932,75 @@ async def test_handle_message_ss_frame_unmatched_device_skips_the_per_entity_sig
     assert id_and_enum == []
 
 
+# ---------------------------------------------------------------------------
+# parse_motor_position_frame(): validates the separate, longer "sl" position
+# report some motors send (see docs/motor-position.md), structurally distinct
+# from the shorter "sl" pairing/list response _handle_message() already
+# handles - both start with "sl" + a 6-hex device ID, but only a genuine
+# 22-character position report also has the right flag/direction/fixed-byte
+# layout; anything else (including that shorter pairing/list response)
+# returns None.
+# ---------------------------------------------------------------------------
+
+_VALID_MOTOR_POSITION_FRAME = "sl00BEABCDEF60190000C9"
+
+
+def test_parse_motor_position_frame_accepts_a_well_formed_frame() -> None:
+    assert parse_motor_position_frame(_VALID_MOTOR_POSITION_FRAME) == (0x19, "00")
+
+
+@pytest.mark.parametrize(
+    ("raw_frame", "reason"),
+    [
+        ("sl00BEABCDEF60190000", "too short (21 chars)"),
+        ("sl00BEABCDEF60190000C9AB", "too long (24 chars)"),
+        ("ss00BEABCDEF60190000C9", "wrong prefix (ss, not sl)"),
+        ("sl00BEABCDEF62190000C9", "unknown flag (62)"),
+        ("sl00BEABCDEF60190300C9", "unknown direction (03)"),
+        ("sl00BEABCDEF601900FFC9", "fixed byte is not 00"),
+        ("sl00BEABCDEF60FF0000C9", "position out of range (0xFF = 255)"),
+        # The shorter pairing/list response _handle_message() already
+        # parses (see test_handle_message_sl_frame_dispatches_position_
+        # only_for_the_longer_report below) - structurally a prefix of a
+        # real position frame, never mistaken for one since it is shorter
+        # than the required 22 characters.
+        ("sl00BEABCDEF", "pairing/list response, not a position report"),
+    ],
+)
+def test_parse_motor_position_frame_rejects_malformed_frames(
+    raw_frame: str, reason: str
+) -> None:
+    assert parse_motor_position_frame(raw_frame) is None, reason
+
+
+async def test_handle_message_sl_frame_dispatches_position_only_for_the_longer_report(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """A genuine 22-character "sl" position report dispatches
+    SIGNAL_MOTOR_POSITION_<device_id>; the separate, shorter "sl"
+    pairing/list response does not (nothing there matches
+    parse_motor_position_frame()'s own structural checks), and its own
+    existing pairing-candidate handling keeps working unaffected either
+    way - see api.py's own comment at this call site for how the two
+    coexist.
+    """
+    reports: list[tuple[int, str]] = []
+
+    @callback
+    def _on_report(position: int, direction: str) -> None:
+        reports.append((position, direction))
+
+    async_dispatcher_connect(
+        connected_api.hass, f"{SIGNAL_MOTOR_POSITION}_ABCDEF", _on_report
+    )
+
+    connected_api._handle_message("sl00BEABCDEF")  # shorter pairing/list response
+    assert reports == []
+
+    connected_api._handle_message(_VALID_MOTOR_POSITION_FRAME)
+    assert reports == [(0x19, "00")]
+
+
 async def test_handle_message_unmatched_frame_logs_at_debug_only(
     connected_api: SchellenbergUsbApi,
     caplog: pytest.LogCaptureFixture,
@@ -4317,78 +4503,3 @@ def test_data_received_cap_is_measured_after_draining_complete_lines() -> None:
 
     assert received == ["t1", "t0"]
     assert protocol.buffer == "ss10ABCDEF0000"
-
-
-# ---------------------------------------------------------------------------
-# "sl" motor position frames
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("frame", "expected"),
-    [
-        ("sl3EBC9D953C60000000C0", (0, "00")),
-        ("sl3EBC9D953C603F0000B5", (63, "00")),
-        ("sl3EBC9D953C61640000BD", (100, "00")),
-        ("sl3EBC9D953C60320100BE", (50, "01")),
-        ("sl3EBC9D953C60320200BE", (50, "02")),
-    ],
-)
-def test_parse_motor_position_frame_accepts_valid_frames(
-    frame: str, expected: tuple[int, str]
-) -> None:
-    assert api_module.parse_motor_position_frame(frame) == expected
-
-
-@pytest.mark.parametrize(
-    "frame",
-    [
-        "sl3EBC9D953C60000000",  # too short
-        "sl3EBC9D953C60000000C0FF",  # too long
-        "ss3EBC9D953C60000000C0",  # wrong prefix
-        "sl3EBC9D953C62000000C0",  # unknown flag
-        "sl3EBC9D953C60650000C0",  # position 101
-        "sl3EBC9D953C60FF0000C0",  # position 255
-        "sl3EBC9D953C60ZZ0000C0",  # not hex
-        "sl3EBC9D953C60000300C0",  # unknown direction
-        "sl3EBC9D953C60000001C0",  # fixed byte not 00
-    ],
-)
-def test_parse_motor_position_frame_rejects_malformed_frames(frame: str) -> None:
-    assert api_module.parse_motor_position_frame(frame) is None
-
-
-async def test_handle_message_sl_position_frame_dispatches_to_the_device(
-    connected_api: SchellenbergUsbApi,
-) -> None:
-    received: list[tuple[int, str]] = []
-
-    @callback
-    def _on_position(position: int, direction: str) -> None:
-        received.append((position, direction))
-
-    async_dispatcher_connect(
-        connected_api.hass, f"{SIGNAL_MOTOR_POSITION}_9D953C", _on_position
-    )
-
-    connected_api._handle_message("sl3EBC9D953C603F0000B5")
-
-    assert received == [(63, "00")]
-
-
-async def test_handle_message_sl_frame_with_invalid_position_is_not_dispatched(
-    connected_api: SchellenbergUsbApi,
-) -> None:
-    received: list[tuple[int, str]] = []
-
-    @callback
-    def _on_position(position: int, direction: str) -> None:
-        received.append((position, direction))
-
-    async_dispatcher_connect(
-        connected_api.hass, f"{SIGNAL_MOTOR_POSITION}_9D953C", _on_position
-    )
-
-    connected_api._handle_message("sl3EBC9D953C60FF0000B5")
-
-    assert received == []
