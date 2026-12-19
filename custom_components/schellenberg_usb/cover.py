@@ -80,6 +80,7 @@ from .runtime_translation_text import (
     runtime_translation_text as _runtime_translation_text,
 )
 from .runtime_translation_text import translate_block_reason as _translate_block_reason
+from .runtime_translation_text import translate_phrase as _translate_phrase
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -337,11 +338,13 @@ async def async_setup_entry(
 class SchellenbergCover(CoverEntity, RestoreEntity):
     """Representation of a single Schellenberg-controlled roller shutter/blind.
 
-    While moving, the position is estimated from elapsed time against a
-    calibrated (or default) travel time. Once a motor that sends "sl"
-    position frames comes to rest, its own reported position replaces the
-    estimate; status broadcasts, manual sync, and calibration events also
-    resynchronize it.
+    While moving, position is estimated from elapsed time against a
+    calibrated (or default) travel time, since no "sl" motor-position
+    report arrives until the motor has come to a stop. That estimate is
+    then resynchronized whenever a status broadcast, manual sync,
+    calibration event, or - once the motor reports itself stopped - a
+    motor position report (see _handle_motor_position()) provides a more
+    authoritative data point.
     """
 
     _attr_has_entity_name = True
@@ -427,8 +430,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._attr_is_opening = False
         self._attr_is_closing = False
         self._attr_current_cover_position: int | None = None
-        self._motor_position_confirmed = False
-        self._motor_report_time: str | None = None
 
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, device_id)},
@@ -499,6 +500,18 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._position_source_kind = "startup default"
         self._position_confirmed_since_restart = False
         self._full_travel_resync_direction: str | None = None
+        # Wall-clock time of the last motor position report actually
+        # applied (see _handle_motor_position()) - exposed via
+        # extra_state_attributes for dashboards/automations, separate from
+        # self._position_source_kind's own richer, multi-valued history
+        # (which also covers calibration, manual sync, restored state,
+        # etc.) used by diagnostics.py and the Developer Tools page. Only
+        # ever set on a genuine, guard-passing update, never on a report
+        # _handle_motor_position() ignores or treats as a redundant
+        # duplicate - see that method's own docstring for why updating it
+        # unconditionally would reintroduce the very "duplicate dashboard
+        # timestamp" regression this feature was built to avoid.
+        self._motor_report_time: str | None = None
         # This blind's last REALLY confirmed direction ("opening"/
         # "closing"), set only by _apply_decoded_event()'s STARTED_MOVING
         # branch (a reliably decoded echo, from either the primary
@@ -552,6 +565,42 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         if self._attr_is_closed:
             return "mdi:window-shutter"
         return "mdi:window-shutter-open"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose the current position's source, visible without opening diagnostics.
+
+        self._position_source_kind already drives diagnostics.py and the
+        Developer Tools test-motor page (via self._record_position_update())
+        with a richer, multi-valued history - "startup default", "restored
+        HA state", "restored own backup", "calibration", "manual sync",
+        "motor report", "primary status", "secondary identity activity",
+        "HA command", "unconfirmed stop" - so it is reused here as-is
+        rather than introducing a second, narrower motor-vs-estimate flag
+        that could drift out of sync with it.
+
+        Translated the same way the Developer Tools page already
+        translates this same value (config_flow.py's own
+        "position_source" placeholder, sourced from this identical
+        self._position_source_kind) - without this, a German/Spanish/
+        French installation would see these internal English literals
+        appear untranslated directly on the entity/dashboard for the
+        first time, inconsistent with how the very same value already
+        reads on that page. translate_phrase() falls back to the English
+        literal for any value missing from its own phrase table, so an
+        unrecognized or future value never disappears, just shows
+        untranslated.
+
+        self._motor_report_time is the wall-clock time of the last motor
+        position report actually applied (None if none yet this session)
+        - see _handle_motor_position()'s own docstring for why it is only
+        ever updated on that method's genuine-update path, never on a
+        report it ignores or treats as a duplicate.
+        """
+        return {
+            "position_source": _translate_phrase(self.hass, self._position_source_kind),
+            "motor_report_time": self._motor_report_time,
+        }
 
     async def async_added_to_hass(self) -> None:
         """Restore the last known position and subscribe to update signals."""
@@ -725,6 +774,21 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                     self._handle_event,
                 )
             )
+            # Keyed by device_id alone (no enum) to match how api.py's
+            # _handle_message() dispatches it - a motor position report
+            # carries no enum/channel of its own, unlike an "ss" status
+            # frame. Not every device sends these (see
+            # docs/motor-position.md); a device that never does simply
+            # never triggers _handle_motor_position(), and the existing
+            # time-based estimate stays in charge exactly as it always
+            # has for every cover in this integration.
+            self.async_on_remove(
+                async_dispatcher_connect(
+                    self.hass,
+                    f"{SIGNAL_MOTOR_POSITION}_{self._status_device_id}",
+                    self._handle_motor_position,
+                )
+            )
 
         # One subscription per secondary identity (an additional physical
         # remote/wall-switch paired directly to the same motor, distinct
@@ -738,15 +802,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                     self.hass,
                     f"{SIGNAL_DEVICE_EVENT}_{secondary_device_id}_{secondary_enum}",
                     self._handle_secondary_activity,
-                )
-            )
-
-        if self._status_device_id is not None:
-            self.async_on_remove(
-                async_dispatcher_connect(
-                    self.hass,
-                    f"{SIGNAL_MOTOR_POSITION}_{self._status_device_id.upper()}",
-                    self._handle_motor_position,
                 )
             )
 
@@ -863,64 +918,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         """Refresh entity state when the hub's overall status changes."""
         self.async_write_ha_state()
 
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        """Tell whether the last position came from the motor or an estimate."""
-        return {
-            "position_source": (
-                "motor" if self._motor_position_confirmed else "estimated"
-            ),
-            "motor_report_time": self._motor_report_time,
-        }
-
-    @callback
-    def _handle_motor_position(self, motor_position: int, direction: str) -> None:
-        """Apply a position reported by the motor while it is stopped.
-
-        Reports sent while the motor moves are ignored; the time-based estimate
-        stays in charge until the motor reports standing still.
-        """
-        if direction != "00":
-            return
-        if self._attr_is_opening or self._attr_is_closing:
-            return
-        new_position = 100 - max(0, min(100, int(motor_position)))
-        previous_position = self._attr_current_cover_position
-        self._motor_position_confirmed = True
-        self._motor_report_time = dt_util.now().isoformat(timespec="seconds")
-        if previous_position == new_position:
-            self.async_write_ha_state()
-            return
-        self._stop_position_tracking()
-        self._attr_current_cover_position = new_position
-        self._attr_is_closed = new_position == 0
-        self._attr_is_opening = False
-        self._attr_is_closing = False
-        self._move_start_time = None
-        self._move_start_position = None
-        self._target_position = None
-        self._position_tracking_is_guessed = False
-        self._position_update_source = "motor position report"
-        self._position_source_kind = "motor report"
-        self._position_confirmed_since_restart = True
-        self._full_travel_resync_direction = None
-        self._record_position_update(
-            source=self._position_update_source,
-            direction="idle",
-            previous_position=previous_position,
-            new_position=new_position,
-            status="confirmed via sl frame",
-            durable=False,
-        )
-        _LOGGER.info(
-            "Motor position report applied cover=%s previous_position=%s "
-            "new_position=%d",
-            self._device_name,
-            previous_position,
-            new_position,
-        )
-        self.async_write_ha_state()
-
     @callback
     def _handle_manual_position_sync(self, position: int) -> None:
         """Apply a position manually confirmed via Developer Tools."""
@@ -956,6 +953,97 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             self._command_device_id,
             previous_position,
             normalized_position,
+        )
+        self.async_write_ha_state()
+
+    @callback
+    def _handle_motor_position(self, motor_position: int, direction: str) -> None:
+        """Apply a position reported by the motor while it stands still.
+
+        Reports sent while the motor is moving ("01" opening, "02"
+        closing) are ignored outright; the time-based estimate stays in
+        charge until the motor reports itself stopped ("00"). The same
+        guard also holds for as long as self._move_start_time is still
+        set, not only while self._attr_is_opening/_is_closing happen to
+        be True right now - a stray report that arrives in the narrow
+        gap around a multi-step move's own internal phase changes (a
+        resend, or set_cover_position's own open/close legs) must not be
+        mistaken for that move's end and silently rewind the estimate the
+        move itself is still relying on; doing so was observed to make
+        some covers' own auto-stop-at-target logic stop early, since it
+        would then be counting from a stale, pre-move baseline instead of
+        the move actually in progress - see this feature's own CHANGELOG
+        entry for both this and the next guard below.
+
+        A report whose position exactly matches the last one already
+        applied from a motor report (not merely the last estimate) is
+        skipped entirely rather than triggering a second
+        async_write_ha_state() - motors are observed to resend their own
+        "sl" frame for the same resting position more than once (same
+        general pattern as this protocol's documented command resends),
+        and writing state again for genuinely the same confirmation
+        creates a second, practically simultaneous dashboard/history
+        entry for what is really one physical event. The first
+        confirmation after a move is never skipped this way: at that
+        point self._position_source_kind is still whatever the move
+        itself set it to (never "motor report" yet), so the position
+        source visibly changing from estimated to confirmed is still
+        recorded, even on the rare move that already estimated the exact
+        right resting position.
+
+        self._motor_report_time (exposed via extra_state_attributes,
+        alongside self._position_source_kind) is likewise only ever
+        touched on this same genuine-update path, never on a report this
+        method ignores or treats as a redundant duplicate - updating it
+        unconditionally would bump the entity's visible state on every
+        resend even when nothing else about the position changed,
+        reintroducing the same duplicate-timestamp problem this method's
+        other guards above already exist to avoid.
+        """
+        if direction != "00":
+            return
+        if (
+            self._attr_is_opening
+            or self._attr_is_closing
+            or self._move_start_time is not None
+        ):
+            return
+        new_position = 100 - max(0, min(100, int(motor_position)))
+        previous_position = self._attr_current_cover_position
+        if (
+            previous_position == new_position
+            and self._position_source_kind == "motor report"
+        ):
+            return
+        self._stop_position_tracking()
+        self._attr_current_cover_position = new_position
+        self._attr_is_closed = new_position == 0
+        self._attr_is_opening = False
+        self._attr_is_closing = False
+        self._move_start_time = None
+        self._move_start_position = None
+        self._target_position = None
+        self._position_tracking_is_guessed = False
+        self._position_update_source = "motor position report"
+        self._position_source_kind = "motor report"
+        self._position_confirmed_since_restart = True
+        self._full_travel_resync_direction = None
+        self._motor_report_time = dt_util.now().isoformat(timespec="seconds")
+        self._record_position_update(
+            source=self._position_update_source,
+            direction="idle",
+            previous_position=previous_position,
+            new_position=new_position,
+            status="confirmed via sl frame",
+            durable=False,
+        )
+        _LOGGER.info(
+            "Motor position report applied cover=%s command_device_id=%s "
+            "previous_position=%s new_position=%d status=confirmed via sl frame",
+            self._device_name,
+            self._command_device_id,
+            previous_position,
+            new_position,
         )
         self.async_write_ha_state()
 
@@ -1016,7 +1104,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self.async_write_ha_state()
 
     async def _async_handle_hass_stop(self, _event: Event) -> None:
-        """Freeze the tracked position before Home Assistant shuts down."""
+        """Freeze the current (estimated or motor-confirmed) position on HA shutdown."""
         await self._async_shutdown_position_tracking("Home Assistant stopping")
 
     async def _async_shutdown_position_tracking(self, reason: str) -> None:
@@ -1523,7 +1611,13 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         return task is not None and not task.done() and not task.cancelling()
 
     def _start_position_tracking(self) -> None:
-        """Start the background loop that tracks position while moving."""
+        """Start the background loop that time-estimates position while moving.
+
+        This covers only the in-between, while the motor is still moving;
+        once it reports itself stopped, _handle_motor_position() applies
+        that confirmed position directly and this loop's own estimate is
+        superseded, not merged with it.
+        """
         existing_task = self._position_update_task
         if self._has_live_position_tracking():
             return
@@ -1715,7 +1809,11 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         )
 
     async def _async_position_update_loop(self) -> None:
-        """Poll and update the estimated position every 0.2s while moving.
+        """Poll and time-estimate position every 0.2s while the cover is moving.
+
+        This loop only ever produces a time-based estimate; a motor
+        position report, once one arrives, is applied separately by
+        _handle_motor_position(), not through this loop.
 
         The auto-stop-at-target branch below sends its own control_blind_
         stop() once the elapsed-time estimate reaches an intermediate
@@ -2202,7 +2300,12 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                 self._position_update_task = None
 
     def _update_position(self, *, as_of: float | None = None) -> bool:
-        """Recompute the current position estimate from elapsed travel time.
+        """Recompute the time-estimated current position while the motor moves.
+
+        This is the elapsed-time estimate only; it has no visibility into
+        a motor position report, which only ever arrives once the motor
+        has stopped (see _handle_motor_position()) and is applied there
+        directly, bypassing this method entirely.
 
         as_of overrides what "now" means for this one call, as a
         time.monotonic()-comparable value; every caller but one omits it
@@ -2596,7 +2699,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self.async_write_ha_state()
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
-        """Stop the cover, freezing the tracked position once it lands.
+        """Stop the cover, freezing the current (estimated or motor-confirmed) position.
 
         Sent via control_blind_stop(), which falls back to a plain
         control_blind() write if its own brief serialization cannot be had

@@ -350,13 +350,29 @@ def _resolve_status_command(message: str) -> str:
 
 
 def parse_motor_position_frame(message: str) -> tuple[int, str] | None:
-    """Validate an ``sl`` position frame and return ``(position, direction)``.
+    """Validate an "sl" position frame and return (position, direction).
 
-    Layout: ``sl`` + 4 hex prefix + 6 hex device ID + flag (60/61) + position
-    (hex, 0 = fully open, 100 = fully closed) + direction (00 stopped,
-    01 opening, 02 closing) + ``00`` + trailing byte. The trailing byte varies
-    between otherwise identical frames and is not a checksum, so the frame is
-    validated by structure only. Returns None for anything else.
+    Layout: "sl" + 4 hex prefix + 6 hex device ID + flag (60/61) + position
+    (hex, 0 = fully open, 100 = fully closed) + direction (00 stopped, 01
+    opening, 02 closing) + "00" + trailing byte. Some motors report their
+    own position this way (see docs/motor-position.md and
+    https://github.com/GimpArm/schellenberg_usb/issues/113); the one this
+    project's own hardware was reverse-engineered against does not (see
+    this frame's own "ss" counterpart and _resolve_status_command()
+    above - a wholly different, position-less frame this never touches).
+    The trailing byte varies between otherwise identical frames and is
+    not a checksum - it looks like a signal-strength value (see issue
+    #113) - so this frame is validated by structure only, never by that
+    byte's content.
+
+    A 22-character frame that merely happens to start with "sl" and have
+    a recognized device ID is not itself proof this is a genuine position
+    report rather than coincidental noise resembling one; the flag/
+    direction/fixed-byte checks below are what make a false positive
+    here very unlikely. Returns None for anything shorter or structurally
+    different, including the separate, shorter "sl" pairing/list response
+    _handle_message() already parses right next to this - see that call
+    site's own comment for how the two coexist.
     """
     if (
         len(message) != 22
@@ -1106,8 +1122,15 @@ class SchellenbergUsbApi:
                 self._pairing_future is not None and not self._pairing_future.done(),
             )
 
-            # Position reports are forwarded to the matching cover; see
-            # docs/motor-position.md.
+            # A genuine "sl" position report (see parse_motor_position_
+            # frame()'s own docstring) is structurally distinct from - and
+            # always longer than - the pairing/list response this block
+            # otherwise handles, so trying it here is safe regardless of
+            # whether pairing is active: a position report is forwarded
+            # to the matching cover (if any is listening) either way, and
+            # falls through to the exact same pairing-candidate handling
+            # below if parse_motor_position_frame() returns None, same as
+            # before this existed.
             motor_report = parse_motor_position_frame(message)
             if motor_report is not None:
                 async_dispatcher_send(
@@ -1589,6 +1612,44 @@ class SchellenbergUsbApi:
         )
         return result
 
+    async def _send_allow_pairing_fallbacks(
+        self, device_enum: str, *, source: str
+    ) -> str | None:
+        """Retry the 0x40 allow-pairing command with shorter payload
+        variants, after the standard "0000"-padded one has already
+        failed to get a transmitter-idle confirmation.
+
+        This is not the standard attempt itself - pair_device_and_wait()
+        still sends "40" padded out to four trailing zero digits (e.g.
+        "...940000" overall, after the device_enum and the "9"
+        separator) as its own first, unchanged attempt, exactly as
+        before this method existed, and only calls this one if that
+        fails. Some much older motors are reported to only recognize
+        this same 0x40 command with a shorter padding, so this tries "40"
+        with two trailing zero digits next, and then bare "40" with no
+        padding at all - in that order, stopping at the first variant the
+        stick confirms. A motor whose standard "0000" attempt already
+        succeeds never reaches this method at all.
+
+        Added for pair_device_and_wait() specifically; teach_motor()'s own
+        Developer Tools re-teach still sends only the standard "0000"
+        payload, unchanged, since it was not part of this request.
+
+        Returns the payload that was actually confirmed, or None if both
+        fallback variants failed too - pair_device_and_wait() raises
+        ConnectionError on None, same as it did before this method
+        existed.
+        """
+        for suffix in ("00", ""):
+            payload = f"{CMD_TRANSMIT}{device_enum}9{CMD_ALLOW_PAIRING}{suffix}"
+            if not await self.send_command(payload, source=source):
+                continue
+            if await self._wait_for_transmitter_idle(
+                f"finishing pairing phase finish_40 fallback (suffix={suffix!r})"
+            ):
+                return payload
+        return None
+
     async def pair_device_and_wait(self) -> tuple[str, str] | None:
         """Put the stick into pairing mode and wait for a device to pair."""
         # Reset unconditionally, before any early return below, so this
@@ -1665,27 +1726,47 @@ class SchellenbergUsbApi:
 
             # Every pairing attempt (async_step_user) sends this one
             # sequence: the 0x60 teach command followed by the 0x40
-            # finish/allow-pairing command.
-            pairing_phases = (
-                ("teach_60", pair_command),
-                ("finish_40", finish_pair_command),
+            # finish/allow-pairing command. teach_60 is a single, fixed
+            # attempt; finish_40's own standard "0000" attempt below is
+            # unchanged from before, but - unlike teach_60 - a failure no
+            # longer ends the pairing attempt immediately: see
+            # _send_allow_pairing_fallbacks()'s own docstring for why two
+            # shorter payload variants are tried next, for some much
+            # older motors, before this is treated as a real failure.
+            if not await self.send_command(pair_command, source="pairing"):
+                raise ConnectionError("could not send pairing phase teach_60")
+            if not await self._wait_for_transmitter_idle(
+                "finishing pairing phase teach_60"
+            ):
+                raise ConnectionError(
+                    "stick did not acknowledge pairing phase teach_60"
+                )
+            _LOGGER.info(
+                "Pairing stick ACK completed phase=%s payload=%s "
+                "motor_authorization=unverified",
+                "teach_60",
+                pair_command,
             )
 
-            for phase, payload in pairing_phases:
-                if not await self.send_command(payload, source="pairing"):
-                    raise ConnectionError(f"could not send pairing phase {phase}")
-                if not await self._wait_for_transmitter_idle(
-                    f"finishing pairing phase {phase}"
-                ):
-                    raise ConnectionError(
-                        f"stick did not acknowledge pairing phase {phase}"
-                    )
-                _LOGGER.info(
-                    "Pairing stick ACK completed phase=%s payload=%s "
-                    "motor_authorization=unverified",
-                    phase,
-                    payload,
+            finish_payload_used: str | None = None
+            if await self.send_command(
+                finish_pair_command, source="pairing"
+            ) and await self._wait_for_transmitter_idle(
+                "finishing pairing phase finish_40"
+            ):
+                finish_payload_used = finish_pair_command
+            else:
+                finish_payload_used = await self._send_allow_pairing_fallbacks(
+                    device_enum, source="pairing"
                 )
+            if finish_payload_used is None:
+                raise ConnectionError("could not send pairing phase finish_40")
+            _LOGGER.info(
+                "Pairing stick ACK completed phase=%s payload=%s "
+                "motor_authorization=unverified",
+                "finish_40",
+                finish_payload_used,
+            )
         except TimeoutError:
             _LOGGER.warning("Pairing timeout - no device responded with ID")
             return None
