@@ -150,6 +150,47 @@ def test_translate_phrase_translates_the_two_previously_missing_phrases() -> Non
             assert translated != phrase, (language, phrase)
 
 
+def test_translate_phrase_translates_motor_report_and_unconfirmed_stop() -> None:
+    """Regression: "motor report" and "unconfirmed stop" - two
+    self._position_source_kind values cover.py already set before today's
+    sl-frame motor-position feature, but neither was ever in
+    _PHRASE_TRANSLATIONS for de/es/fr - a pre-existing gap the same as
+    "fresh calibration result" above, just never previously caught since
+    config_flow.py's Developer Tools page translates this same value via
+    translate_phrase() too and silently fell back to the English literal.
+    "motor report" in particular is now cover.py's own new
+    extra_state_attributes property's single most common value once a
+    motor starts confirming its own position, making this gap newly
+    user-visible on the entity/dashboard itself rather than only in a
+    diagnostics page a person has to go looking for.
+    """
+    for language in ("de", "es", "fr"):
+        hass = _hass_with_language(language)
+        for phrase in ("motor report", "unconfirmed stop"):
+            translated = translate_phrase(hass, phrase)
+            assert translated != phrase, (language, phrase)
+
+
+def test_translate_phrase_translates_the_two_unconfirmed_timeout_phrases() -> None:
+    """Regression: "unconfirmed - position update loop timed out" and
+    "unconfirmed - backstop exhausted" - two more self._position_source_kind
+    values cover.py already set before today's changes (cover.py's position
+    update loop and its auto-stop backstop, respectively) - same
+    pre-existing gap as "motor report"/"unconfirmed stop" above, found by
+    a dedicated review of this same class of gap once cover.py's new
+    extra_state_attributes property made position_source newly visible
+    directly on the entity rather than only in diagnostics.
+    """
+    for language in ("de", "es", "fr"):
+        hass = _hass_with_language(language)
+        for phrase in (
+            "unconfirmed - position update loop timed out",
+            "unconfirmed - backstop exhausted",
+        ):
+            translated = translate_phrase(hass, phrase)
+            assert translated != phrase, (language, phrase)
+
+
 def test_translate_phrase_translates_the_secondary_activity_phrases() -> None:
     """Regression: cover.py's _handle_secondary_activity() sets three
     English phrases whenever a secondary status identity's own frame

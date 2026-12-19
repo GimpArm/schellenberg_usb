@@ -73,6 +73,7 @@ from custom_components.schellenberg_usb.const import (
     MOVE_COMMAND_RESEND_DELAY_SECONDS,
     POSITION_UPDATE_LOOP_TIMEOUT_SECONDS,
     SIGNAL_DEVICE_EVENT,
+    SIGNAL_MOTOR_POSITION,
     STATUS_IDENTITY_SOURCE_UNKNOWN,
     STOP_COMMAND_EXTRA_RESENDS,
     STOP_COMMAND_LATENCY_SECONDS,
@@ -5235,6 +5236,214 @@ async def test_handle_manual_position_sync_applies_the_confirmed_position(
     cover._stop_position_tracking.assert_called_once_with()
 
 
+# ---------------------------------------------------------------------------
+# _handle_motor_position(): applies a position a motor reports on its own, via
+# the separate "sl" frame some hardware sends while standing still (see
+# docs/motor-position.md and api.py's parse_motor_position_frame()). The
+# motor's own 0=open/100=closed scale is the opposite of Home Assistant's, so
+# every expected position below is 100 minus the raw value the motor itself
+# reported, matching _handle_motor_position()'s own conversion.
+# ---------------------------------------------------------------------------
+
+
+async def test_handle_motor_position_applies_a_new_confirmed_position(
+    hass: HomeAssistant,
+) -> None:
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 61
+    cover._position_source_kind = "estimated"
+
+    cover._handle_motor_position(20, "00")  # motor scale: 20 -> HA scale: 80
+
+    assert cover._attr_current_cover_position == 80
+    assert cover._attr_is_closed is False
+    assert cover._position_source_kind == "motor report"
+    assert cover._position_confirmed_since_restart is True
+    cover._stop_position_tracking.assert_called_once_with()
+    api.record_position_update.assert_called_once()
+    # The diagnostics/Developer Tools view (api.get_last_position_update(),
+    # read by diagnostics.py and config_flow.py) must be able to tell a
+    # motor-confirmed position apart from a plain elapsed-time estimate -
+    # both the "status" label and the "position_source" kind need to be
+    # distinct from the "estimated"/"estimated/unconfirmed" values used
+    # elsewhere, not merely collapse into one of those.
+    _, update_kwargs = api.record_position_update.call_args
+    assert update_kwargs["status"] == "confirmed via sl frame"
+    assert update_kwargs["position_source"] == "motor report"
+
+
+async def test_handle_motor_position_ignores_reports_while_the_motor_is_moving(
+    hass: HomeAssistant,
+) -> None:
+    """direction "01"/"02" means the motor is still moving - the
+    time-based estimate stays in charge until it reports "00" (stopped).
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._attr_current_cover_position = 61
+
+    cover._handle_motor_position(20, "01")
+    cover._handle_motor_position(20, "02")
+
+    assert cover._attr_current_cover_position == 61
+    api.record_position_update.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("is_opening", "is_closing", "move_start_time"),
+    [
+        (True, False, None),
+        (False, True, None),
+        # The new guard this feature adds: _move_start_time can still be
+        # set even in a moment where is_opening/is_closing briefly are
+        # not (an internal phase change mid-move) - a stray report must
+        # not be mistaken for that move's own end in that gap either, see
+        # _handle_motor_position()'s own docstring for why a wrongly
+        # applied one was observed to make some covers' auto-stop-at-
+        # target logic stop early.
+        (False, False, 123.0),
+    ],
+)
+async def test_handle_motor_position_ignores_reports_during_any_part_of_a_move(
+    hass: HomeAssistant,
+    is_opening: bool,
+    is_closing: bool,
+    move_start_time: float | None,
+) -> None:
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._attr_current_cover_position = 61
+    cover._attr_is_opening = is_opening
+    cover._attr_is_closing = is_closing
+    cover._move_start_time = move_start_time
+
+    cover._handle_motor_position(20, "00")
+
+    assert cover._attr_current_cover_position == 61
+    api.record_position_update.assert_not_called()
+
+
+async def test_handle_motor_position_skips_a_redundant_identical_confirmation(
+    hass: HomeAssistant,
+) -> None:
+    """A second "sl" report confirming the exact same resting position
+    already applied by an earlier motor report must not trigger a second
+    async_write_ha_state()/history entry for what is really one physical
+    event - the duplicate-dashboard-timestamp symptom this feature's own
+    CHANGELOG entry describes. Only the first confirmation after a move
+    (position_source_kind not yet "motor report") is ever recorded this
+    way; a second, identical one is a no-op.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._attr_current_cover_position = 80
+    cover._position_source_kind = "motor report"  # already confirmed once
+
+    cover._handle_motor_position(20, "00")  # same position again (100-20=80)
+
+    assert cover._attr_current_cover_position == 80
+    api.record_position_update.assert_not_called()
+
+
+async def test_handle_motor_position_does_not_bump_motor_report_time_on_a_duplicate(
+    hass: HomeAssistant,
+) -> None:
+    """self._motor_report_time (exposed via extra_state_attributes) must
+    stay exactly as untouched by a skipped, redundant confirmation as
+    self._attr_current_cover_position itself is - see
+    test_handle_motor_position_skips_a_redundant_identical_confirmation
+    above for the position/async_write_ha_state() side of this same
+    guard. Bumping the timestamp here even though nothing else changed
+    would reintroduce the "duplicate dashboard timestamp" regression this
+    feature's own guards exist to avoid, just one attribute over.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._attr_current_cover_position = 80
+    cover._position_source_kind = "motor report"  # already confirmed once
+    cover._motor_report_time = "2026-01-01T00:00:00"
+
+    cover._handle_motor_position(20, "00")  # same position again (100-20=80)
+
+    assert cover._motor_report_time == "2026-01-01T00:00:00"
+
+
+async def test_extra_state_attributes_reflects_the_latest_motor_report(
+    hass: HomeAssistant,
+) -> None:
+    """extra_state_attributes must surface the same position_source/
+    motor_report_time a motor-confirmed update just set, so the
+    distinction is visible on the entity itself (Developer Tools ->
+    States, dashboards, automations) and not only through diagnostics.py
+    or the Developer Tools test-motor page.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 61
+    # "startup default" is _position_source_kind's own real initial value
+    # (set in __init__) - unlike the "status" field recorded alongside it
+    # (api.py's record_position_update()), _position_source_kind itself
+    # never actually takes the value "estimated" in production.
+    cover._position_source_kind = "startup default"
+    assert cover.extra_state_attributes == {
+        "position_source": "startup default",
+        "motor_report_time": None,
+    }
+
+    cover._handle_motor_position(20, "00")  # motor scale: 20 -> HA scale: 80
+
+    attributes = cover.extra_state_attributes
+    assert attributes["position_source"] == "motor report"
+    assert attributes["motor_report_time"] is not None
+
+
+async def test_extra_state_attributes_translates_position_source(
+    hass: HomeAssistant,
+) -> None:
+    """position_source must go through the same translate_phrase() lookup
+    the Developer Tools page already applies to this identical
+    self._position_source_kind value (config_flow.py's own
+    "position_source" placeholder) - otherwise a non-English installation
+    would see raw English literals like "secondary identity activity"
+    newly appear directly on the entity/dashboard, inconsistent with how
+    the very same value already reads on that page.
+    """
+    hass.config.language = "de"
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._position_source_kind = "secondary identity activity"
+
+    assert cover.extra_state_attributes["position_source"] == (
+        "Aktivität der sekundären Identität"
+    )
+
+
+async def test_handle_motor_position_records_the_first_confirmation_even_if_unchanged(
+    hass: HomeAssistant,
+) -> None:
+    """The time-based estimate can coincidentally already land on the
+    exact position the motor later confirms (a full-range move, say) -
+    that first confirmation is still worth recording, since the position
+    *source* visibly changes from estimated to confirmed even though the
+    number does not; see test_handle_motor_position_skips_a_redundant_
+    identical_confirmation above for the different, second-time case
+    this does not cover.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 80
+    cover._position_source_kind = "estimated"
+
+    cover._handle_motor_position(20, "00")
+
+    assert cover._position_source_kind == "motor report"
+    api.record_position_update.assert_called_once()
+
+
 async def test_handle_calibration_completed_ignores_a_different_device(
     hass: HomeAssistant,
 ) -> None:
@@ -5615,6 +5824,29 @@ async def test_added_to_hass_wires_up_the_status_identity_signal(
     await hass.async_block_till_done()
 
     assert cover._attr_is_opening is True
+
+
+async def test_added_to_hass_wires_up_the_motor_position_signal(
+    hass: HomeAssistant,
+) -> None:
+    """Keyed by status device_id alone (no enum), matching how api.py's
+    _handle_message() dispatches a validated "sl" position report - see
+    that call site's own comment in cover.py's async_added_to_hass() for
+    why no enum is part of this signal, unlike SIGNAL_DEVICE_EVENT above.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api, status_device_id="FEDCBA", status_enum="05")
+    cover.async_get_last_state = AsyncMock(  # type: ignore[method-assign]
+        return_value=None
+    )
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 61
+
+    await cover.async_added_to_hass()
+    async_dispatcher_send(hass, f"{SIGNAL_MOTOR_POSITION}_FEDCBA", 20, "00")
+    await hass.async_block_till_done()
+
+    assert cover._attr_current_cover_position == 80  # motor scale: 20 -> HA scale: 80
 
 
 async def test_added_to_hass_wires_up_each_secondary_status_identity_signal(
@@ -6287,83 +6519,3 @@ async def test_will_remove_from_hass_cancels_this_devices_in_flight_move(
 
     api.cancel_pending_move.assert_called_once_with("ABCDEF", "10")
     assert call_order == ["cancel_pending_move", "_async_shutdown_position_tracking"]
-
-
-# ---------------------------------------------------------------------------
-# Motor-reported position ("sl" frames)
-# ---------------------------------------------------------------------------
-
-
-async def test_handle_motor_position_applies_the_reported_position_when_stopped(
-    hass: HomeAssistant,
-) -> None:
-    api = MagicMock()
-    cover = _build_cover(hass, api)
-    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
-    cover._attr_current_cover_position = 62
-
-    cover._handle_motor_position(37, "00")
-
-    # Motor reports 0 = fully open, Home Assistant uses 100 = fully open.
-    assert cover._attr_current_cover_position == 63
-    assert cover._attr_is_closed is False
-    assert cover._position_confirmed_since_restart is True
-    assert cover.extra_state_attributes["position_source"] == "motor"
-    assert cover.extra_state_attributes["motor_report_time"] is not None
-    cover._stop_position_tracking.assert_called_once_with()
-
-
-async def test_handle_motor_position_records_the_distinct_status(
-    hass: HomeAssistant,
-) -> None:
-    api = MagicMock()
-    cover = _build_cover(hass, api)
-    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
-    cover._record_position_update = MagicMock()  # type: ignore[method-assign]
-    cover._attr_current_cover_position = 10
-
-    cover._handle_motor_position(0, "00")
-
-    assert cover._record_position_update.call_args.kwargs["status"] == (
-        "confirmed via sl frame"
-    )
-    assert cover._attr_current_cover_position == 100
-
-
-async def test_handle_motor_position_ignores_reports_while_the_motor_moves(
-    hass: HomeAssistant,
-) -> None:
-    api = MagicMock()
-    cover = _build_cover(hass, api)
-    cover._attr_current_cover_position = 40
-
-    cover._handle_motor_position(80, "02")
-
-    assert cover._attr_current_cover_position == 40
-    assert cover.extra_state_attributes["position_source"] == "estimated"
-
-
-async def test_handle_motor_position_ignores_stopped_report_during_own_move(
-    hass: HomeAssistant,
-) -> None:
-    """The time-based estimate stays in charge while this cover is moving."""
-    api = MagicMock()
-    cover = _build_cover(hass, api)
-    cover._attr_is_closing = True
-    cover._attr_current_cover_position = 40
-
-    cover._handle_motor_position(80, "00")
-
-    assert cover._attr_current_cover_position == 40
-    assert cover.extra_state_attributes["position_source"] == "estimated"
-
-
-async def test_extra_state_attributes_default_to_estimated(
-    hass: HomeAssistant,
-) -> None:
-    cover = _build_cover(hass, MagicMock())
-
-    assert cover.extra_state_attributes == {
-        "position_source": "estimated",
-        "motor_report_time": None,
-    }

@@ -589,21 +589,56 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         )
 
     def _test_motor_placeholders(self) -> dict[str, str]:
-        """Build the description placeholders for the test_motor form."""
-        return {
-            "device_id": self._pending_device_id or "",
-            "device_enum": self._pending_device_enum or "",
-            "remote_notice": _runtime_translation_text(
+        """Build the description placeholders for the test_motor form.
+
+        "device_id", "device_enum", "remote_notice", and "retry_notice"
+        are kept as their own placeholders (unchanged from before) purely
+        so existing tests can keep asserting on each ingredient directly;
+        strings.json's own "description" field no longer references any
+        of them. Instead it is just "{test_motor_body}", built here: the
+        full explanatory paragraph (same wording as always, now relocated
+        into runtime_translation_text.py's "test_motor_notice_template"
+        so it can be built conditionally) for a fresh pairing/calibration,
+        or an empty string for async_step_test_existing()'s re-test of an
+        already-paired blind. That re-test has no pairing step to walk
+        the person through and nothing to explain beyond the direction
+        question itself (the "data.test_direction" field, shown
+        separately and unaffected by this), so showing the same
+        remote-control/"complete pairing" paragraph there read as
+        boilerplate left over from the original pairing - see this
+        method's call site for the workflow check.
+        """
+        device_id = self._pending_device_id or ""
+        device_enum = self._pending_device_enum or ""
+        remote_notice = _runtime_translation_text(
+            self.hass,
+            "test_motor_remote_notice_existing"
+            if self._pairing_workflow == "existing"
+            else "test_motor_remote_notice_pairing",
+        )
+        retry_notice = (
+            " " + _runtime_translation_text(self.hass, "test_motor_retry_notice")
+            if self._test_motor_retry_attempted
+            else ""
+        )
+        test_motor_body = (
+            ""
+            if self._pairing_workflow == "existing"
+            else _runtime_translation_text(
                 self.hass,
-                "test_motor_remote_notice_existing"
-                if self._pairing_workflow == "existing"
-                else "test_motor_remote_notice_pairing",
-            ),
-            "retry_notice": (
-                " " + _runtime_translation_text(self.hass, "test_motor_retry_notice")
-                if self._test_motor_retry_attempted
-                else ""
-            ),
+                "test_motor_notice_template",
+                remote_notice=remote_notice,
+                device_id=device_id,
+                device_enum=device_enum,
+                retry_notice=retry_notice,
+            )
+        )
+        return {
+            "device_id": device_id,
+            "device_enum": device_enum,
+            "remote_notice": remote_notice,
+            "retry_notice": retry_notice,
+            "test_motor_body": test_motor_body,
         }
 
     @staticmethod
@@ -665,6 +700,18 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         text for either case; the alternative pairing path - a pairing
         button pressed directly on the device itself - needs neither
         sentence and is unaffected by which one shows.
+
+        None of that explanatory paragraph is actually shown for the
+        async_step_test_existing() re-test, though: strings.json's
+        "description" is just "{test_motor_body}", which
+        _test_motor_placeholders() leaves empty for that workflow - the
+        re-test has no pairing step left to walk through, so only the
+        direction question itself (a separate field, unaffected) remains
+        on screen. "remote_notice"/"retry_notice" above are still
+        computed and returned the same as always for that workflow too,
+        just no longer folded into anything visible - existing tests
+        assert on them directly as independent ingredients, not on the
+        rendered paragraph.
         """
         if not self._pending_device_id or not self._pending_device_enum:
             return self.async_abort(reason="device_not_found")
