@@ -1,6 +1,9 @@
 {
   "domain": "schellenberg_usb",
   "name": "Schellenberg-USB",
+  "categories": [
+    "hubs_protocols.smart_home_hubs"
+  ],
   "codeowners": [
     "@GimpArm",
     "@Freedreams93"
