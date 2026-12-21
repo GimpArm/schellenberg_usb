@@ -3284,6 +3284,12 @@ async def test_test_motor_remote_notice_differs_for_pairing_vs_existing(
     text for that case spells out reselecting the channel too. See
     _test_motor_placeholders()'s own branch on self._pairing_workflow,
     and async_step_test_motor()'s docstring for the full reasoning.
+
+    "remote_notice" itself is asserted here even though strings.json no
+    longer renders it directly (see the "test_motor_body" assertions
+    below) - it is still computed and returned for both workflows, and
+    this is the one place that pins which of the two translated notices
+    each workflow picks.
     """
     monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
     entry = _build_hub_entry(hass, connected_api)
@@ -3306,6 +3312,9 @@ async def test_test_motor_remote_notice_differs_for_pairing_vs_existing(
     assert result["description_placeholders"]["remote_notice"] == (  # type: ignore[index]
         runtime_translation_text(hass, "test_motor_remote_notice_pairing")
     )
+    # A fresh pairing still gets the full explanatory paragraph, built
+    # from the same "remote_notice" just asserted above.
+    assert result["description_placeholders"]["test_motor_body"]  # type: ignore[index]
 
     blind = _add_existing_blind(hass, entry)
     result = await _start_reconfigure_flow(hass, entry, blind)
@@ -3316,6 +3325,9 @@ async def test_test_motor_remote_notice_differs_for_pairing_vs_existing(
     assert result["description_placeholders"]["remote_notice"] == (  # type: ignore[index]
         runtime_translation_text(hass, "test_motor_remote_notice_existing")
     )
+    # An already-paired blind's own re-test shows no paragraph at all -
+    # only the direction question (a separate field) remains on screen.
+    assert result["description_placeholders"]["test_motor_body"] == ""  # type: ignore[index]
 
 
 async def test_did_motor_move_true_for_an_existing_blind_aborts_successfully(
@@ -3989,26 +4001,48 @@ def test_did_motor_move_unified_field_replaces_the_old_boolean_everywhere() -> N
         assert set(options) == {"unselected", "yes", "no", "wrong_motor"}, language
 
 
-def test_test_motor_description_carries_remote_notice_in_every_language() -> None:
-    """test_motor's own description must carry the new "{remote_notice}"
-    placeholder - the workflow-dependent channel-selection/programming-
-    button text added alongside the already-existing "{retry_notice}" -
-    in every one of the four translation files and in strings.json
-    itself, the same way test_calibration_initial_state_forces_an_
-    explicit_choice and test_did_motor_move_unified_field_replaces_the_
-    old_boolean_everywhere above confirm their own cross-language
-    additions. A gap here would otherwise only surface as an unexpanded,
-    literal "{remote_notice}" shown to a person using the affected
-    language - config_flow.py's own _test_motor_placeholders() always
-    supplies the key regardless, so Home Assistant's own placeholder
-    substitution would never raise or warn about it either.
+def test_test_motor_description_is_a_single_conditional_placeholder() -> None:
+    """test_motor's own strings.json/translations "description" must be
+    just the literal "{test_motor_body}" in every language, not the
+    paragraph text itself - _test_motor_placeholders() needs to be able
+    to blank the whole thing out for async_step_test_existing()'s
+    re-test (see its own docstring), which is only possible because
+    Home Assistant's placeholder substitution has nothing else fixed in
+    this field to leave behind. The actual paragraph, with its
+    "{remote_notice}"/"{retry_notice}"/"{device_id}"/"{device_enum}"
+    placeholders, now lives in runtime_translation_text.py's
+    "test_motor_notice_template" instead - see
+    test_test_motor_notice_template_carries_remote_notice_in_every_
+    language below for that.
     """
     for language in ("strings", "en", "de", "es", "fr"):
         description = _load_step(language, "test_motor")["description"]
-        assert "{remote_notice}" in description, language
-        assert "{retry_notice}" in description, language
-        assert "{device_id}" in description, language
-        assert "{device_enum}" in description, language
+        assert description == "{test_motor_body}", language
+
+
+def test_test_motor_notice_template_carries_remote_notice_in_every_language(
+    hass: HomeAssistant,
+) -> None:
+    """runtime_translation_text.py's "test_motor_notice_template" - the
+    paragraph that strings.json's description used to hold directly -
+    must carry "{remote_notice}", "{retry_notice}", "{device_id}", and
+    "{device_enum}" in every language, the same way
+    test_calibration_initial_state_forces_an_explicit_choice and
+    test_did_motor_move_unified_field_replaces_the_old_boolean_
+    everywhere confirm their own cross-language additions. A gap here
+    would otherwise only surface as an unexpanded, literal
+    "{remote_notice}" shown to a person using the affected language -
+    config_flow.py's own _test_motor_placeholders() always supplies the
+    key regardless, so .format()'s own substitution would never raise
+    or warn about it either.
+    """
+    for language in ("en", "de", "es", "fr"):
+        hass.config.language = language
+        template = runtime_translation_text(hass, "test_motor_notice_template")
+        assert "{remote_notice}" in template, language
+        assert "{retry_notice}" in template, language
+        assert "{device_id}" in template, language
+        assert "{device_enum}" in template, language
 
 
 async def test_test_motor_retry_notice_template_never_doubles_its_punctuation(
@@ -4022,18 +4056,18 @@ async def test_test_motor_retry_notice_template_never_doubles_its_punctuation(
     language's own real test_motor_retry_notice text, which already ends
     in its own period - the template must not duplicate that period or
     the space around it, the same way
-    test_test_motor_description_carries_remote_notice_in_every_language
+    test_test_motor_notice_template_carries_remote_notice_in_every_language
     above confirms the placeholder itself survives in every language.
+
+    This now exercises runtime_translation_text.py's own
+    "test_motor_notice_template" directly rather than strings.json's
+    description (which is just the literal, unparameterized
+    "{test_motor_body}" since the test_existing re-test needs to blank
+    the whole paragraph out - see _test_motor_placeholders()).
     """
-    for language, lookup_language in (
-        ("strings", "en"),
-        ("en", "en"),
-        ("de", "de"),
-        ("es", "es"),
-        ("fr", "fr"),
-    ):
-        hass.config.language = lookup_language
-        template = _load_step(language, "test_motor")["description"]
+    for language in ("en", "de", "es", "fr"):
+        hass.config.language = language
+        template = runtime_translation_text(hass, "test_motor_notice_template")
         retry_text = runtime_translation_text(hass, "test_motor_retry_notice")
 
         empty = template.format(

@@ -54,9 +54,10 @@ class SchellenbergLedSwitch(RestoreEntity, SwitchEntity):
 
     _attr_has_entity_name = True
     # Plain (non-ClassVar) annotation matching the base Entity class's own
-    # `str | None` declaration for _attr_translation_key, so tests may clear
-    # it back to None (see make_switch() in tests/test_switch.py) without a
-    # mypy assignment error.
+    # `str | None` declaration for _attr_translation_key - keeps this
+    # attribute assignable back to None without a mypy error, the same as
+    # the base class itself allows, even though nothing in this codebase
+    # (tests included) actually does that today.
     _attr_translation_key: str | None = "led"
 
     def __init__(

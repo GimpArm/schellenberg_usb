@@ -121,6 +121,14 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "the programming button; only then can the test command "
             "reach the motor."
         ),
+        "test_motor_notice_template": (
+            "{remote_notice} Choose a shutter movement direction and then "
+            "press Test: The shutter moves briefly in this shutter "
+            "movement direction and then stops automatically again. This "
+            "addresses device {device_id}/{device_enum}. Watch the "
+            "shutter while doing this.{retry_notice} Afterwards, press "
+            "the programming button again to complete pairing."
+        ),
         "recalibration_notice": (
             "\n\nNote: If a remote control is already linked to this "
             "shutter in Home Assistant's Schellenberg USB integration, it "
@@ -298,6 +306,15 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "dieser Fernbedienung den Kanal des Motors aus, den Sie "
             "koppeln möchten, und drücken Sie die Programmiertaste; "
             "erst dann kann der Testbefehl den Motor erreichen."
+        ),
+        "test_motor_notice_template": (
+            "{remote_notice} Wählen Sie eine Rollladenfahrtrichtung und "
+            "drücken Sie dann Test: Der Rollladen bewegt sich kurz in "
+            "diese Rollladenfahrtrichtung und stoppt danach automatisch "
+            "wieder. Angesprochen wird das Gerät {device_id}/"
+            "{device_enum}. Beobachten Sie dabei den Rollladen."
+            "{retry_notice} Drücken Sie anschließend die "
+            "Programmiertaste erneut, um die Kopplung abzuschließen."
         ),
         "recalibration_notice": (
             "\n\nAchtung: Hatten Sie für diesen Rollladen bereits eine "
@@ -483,6 +500,15 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "seleccione primero en ese mando el canal de este motor y "
             "pulse el botón de programación; solo entonces podrá llegar "
             "el comando de prueba al motor."
+        ),
+        "test_motor_notice_template": (
+            "{remote_notice} Elija una dirección de movimiento de la "
+            "persiana y pulse Probar: la persiana se moverá brevemente "
+            "en esa dirección y se detendrá automáticamente. Esto "
+            "afecta al dispositivo {device_id}/{device_enum}. Observe "
+            "la persiana durante el proceso.{retry_notice} A "
+            "continuación, pulse de nuevo el botón de programación "
+            "para completar el emparejamiento."
         ),
         "recalibration_notice": (
             "\n\nAtención: si ya hay un mando a distancia vinculado a esta "
@@ -671,6 +697,15 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "n'est qu'alors que la commande de test peut atteindre le "
             "moteur."
         ),
+        "test_motor_notice_template": (
+            "{remote_notice} Choisissez une direction de mouvement du "
+            "volet et appuyez sur Tester : le volet se déplace "
+            "brièvement dans cette direction de mouvement du volet et "
+            "s'arrête ensuite automatiquement. Cela concerne l'appareil "
+            "{device_id}/{device_enum}. Observez le volet pendant ce "
+            "temps.{retry_notice} Appuyez ensuite à nouveau sur le "
+            "bouton de programmation pour terminer l'appairage."
+        ),
         "recalibration_notice": (
             "\n\nAttention : si une télécommande est déjà liée à ce volet "
             "dans l'intégration Schellenberg USB de Home Assistant, elle "
@@ -823,15 +858,21 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "restored own backup": "aus eigenem Backup wiederhergestellt",
         "manual sync": "manueller Abgleich",
         "calibration": "Kalibrierung",
+        "motor report": "Motor-Rückmeldung",
         "primary status": "Primärstatus",
         "secondary identity activity": "Aktivität der sekundären Identität",
         "secondary identity activity (direction toggled, unconfirmed)": (
             "Aktivität der sekundären Identität (Richtung umgeschaltet, unbestätigt)"
         ),
         "unconfirmed - direction toggled": "unbestätigt - Richtung umgeschaltet",
+        "unconfirmed - position update loop timed out": (
+            "unbestätigt - Positions-Update-Schleife abgelaufen"
+        ),
+        "unconfirmed - backstop exhausted": "unbestätigt - Rückfallsicherung erschöpft",
         "command": "Befehl",
         "reliably decoded": "zuverlässig dekodiert",
         "HA command": "Home-Assistant-Befehl",
+        "unconfirmed stop": "unbestätigter Stopp",
         "Home Assistant open command": "Home-Assistant-Befehl „Öffnen“",
         "Home Assistant close command": "Home-Assistant-Befehl „Schließen“",
         "Home Assistant stop command": "Home-Assistant-Befehl „Stopp“",
@@ -905,15 +946,24 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "restored own backup": "copia de seguridad propia restaurada",
         "manual sync": "sincronización manual",
         "calibration": "calibración",
+        "motor report": "informe del motor",
         "primary status": "estado primario",
         "secondary identity activity": "actividad de la identidad secundaria",
         "secondary identity activity (direction toggled, unconfirmed)": (
             "actividad de la identidad secundaria (dirección invertida, no confirmada)"
         ),
         "unconfirmed - direction toggled": "no confirmada - dirección invertida",
+        "unconfirmed - position update loop timed out": (
+            "no confirmada - tiempo de espera agotado del bucle de "
+            "actualización de posición"
+        ),
+        "unconfirmed - backstop exhausted": (
+            "no confirmada - mecanismo de respaldo agotado"
+        ),
         "command": "comando",
         "reliably decoded": "decodificada de forma fiable",
         "HA command": "comando de Home Assistant",
+        "unconfirmed stop": "parada no confirmada",
         "Home Assistant open command": "Comando de apertura de Home Assistant",
         "Home Assistant close command": "Comando de cierre de Home Assistant",
         "Home Assistant stop command": "Comando de parada de Home Assistant",
@@ -986,15 +1036,23 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "restored own backup": "sauvegarde interne restaurée",
         "manual sync": "synchronisation manuelle",
         "calibration": "calibrage",
+        "motor report": "rapport du moteur",
         "primary status": "état principal",
         "secondary identity activity": "activité de l'identité secondaire",
         "secondary identity activity (direction toggled, unconfirmed)": (
             "activité de l'identité secondaire (direction inversée, non confirmée)"
         ),
         "unconfirmed - direction toggled": "non confirmée - direction inversée",
+        "unconfirmed - position update loop timed out": (
+            "non confirmée - boucle de mise à jour de la position expirée"
+        ),
+        "unconfirmed - backstop exhausted": (
+            "non confirmée - sécurité de secours épuisée"
+        ),
         "command": "commande",
         "reliably decoded": "décodée de manière fiable",
         "HA command": "commande Home Assistant",
+        "unconfirmed stop": "arrêt non confirmé",
         "Home Assistant open command": "Commande d'ouverture Home Assistant",
         "Home Assistant close command": "Commande de fermeture Home Assistant",
         "Home Assistant stop command": "Commande d'arrêt Home Assistant",

@@ -214,9 +214,14 @@ class CalibrationFlowHandler:
         # old, now-abandoned one. Caching it here means the capture that
         # was actually opened is also the one that gets read back,
         # finishing correctly on its own real data even if a reload raced
-        # it in between - the same class of hazard already solved for
-        # _fresh_calibration_positions, a different piece of per-instance
-        # state (see cover.py's own comment on it for that one).
+        # it in between - caching a value against the exact instance it
+        # came from, rather than re-fetching whatever happens to be live
+        # now, is the same general pattern api.py's own
+        # _fresh_calibration_positions uses to survive a reload (see its
+        # own comment there), even though the specific hazard each one
+        # guards against differs: that one is keyed by blind_id to outlast
+        # a cover entity that does not exist yet, this one holds the api
+        # instance itself to outlast a reload racing a capture in progress.
         self._capture_api = api
         return True
 

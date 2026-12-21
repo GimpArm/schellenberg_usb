@@ -1185,9 +1185,9 @@ async def test_recalibration_fills_status_identity_when_previously_unknown(
 ) -> None:
     """Companion to the regression above: discovery still applies when there
 
-    was nothing to protect. Guards the `if existing_status_known` branch so
-    a fix for the "already known" case can't regress into never applying a
-    freshly discovered identity at all.
+    was nothing to protect. Guards the `if existing_status_confirmed` branch
+    so a fix for the "already known" case can't regress into never applying
+    a freshly discovered identity at all.
     """
     handler, flow = _build_bare_handler(
         hass,
