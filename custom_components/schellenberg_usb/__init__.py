@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from types import MappingProxyType
-from typing import Any
+from typing import Any, NamedTuple
 
 # Home Assistant Core replaced voluptuous with its own "probatio" validation
 # engine in Core 2026.9, aliasing the `voluptuous` import to it in
@@ -40,7 +40,10 @@ from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.dispatcher import (
+    async_dispatcher_connect,
+    async_dispatcher_send,
+)
 from homeassistant.helpers.typing import ConfigType
 
 from .api import SchellenbergUsbApi
@@ -55,7 +58,13 @@ from .const import (
     CONF_CONFIG_ENTRY_ID,
     CONF_DEVICE_ID,
     CONF_ENUM,
+    CONF_GROUP_DEVICE_ID,
+    CONF_GROUP_ENUM,
+    CONF_GROUP_MEMBER_NAMES,
+    CONF_GROUP_MEMBERS,
+    CONF_GROUP_NAME,
     CONF_INITIAL_POSITION,
+    CONF_INVERT_DIRECTION,
     CONF_LAST_CALIBRATION,
     CONF_LAST_CONFIRMED_POSITION,
     CONF_OPEN_TIME,
@@ -63,8 +72,11 @@ from .const import (
     DOMAIN,
     PLATFORMS,
     SERVICE_TEST_COMMAND,
+    SIGNAL_GROUP_IDENTITY_UPDATED,
+    SIGNAL_INVERT_DIRECTION_UPDATED,
     SIGNAL_STICK_STATUS_UPDATED,
     SUBENTRY_TYPE_BLIND,
+    SUBENTRY_TYPE_GROUP,
     SUBENTRY_TYPE_HUB,
     SchellenbergConfigEntry,
 )
@@ -280,9 +292,24 @@ async def async_setup_entry(
     cover/sensor/switch platforms. Finally wires an update listener
     that reloads the whole entry - disconnecting and reconnecting the
     stick - only when a subentry was actually added, removed, or had
-    a non-recalibration field change; see
+    a field change with no live-update path of its own; see
     `reload_ignored_subentry_data_keys` below for why pure calibration
-    updates are deliberately excluded from that comparison.
+    updates, and a handful of other fields, are deliberately excluded
+    from that comparison. Of those excluded fields, renaming a blind or
+    group (its subentry title), changing a blind's CONF_INVERT_DIRECTION,
+    and changing a group's shared CONF_GROUP_DEVICE_ID/CONF_GROUP_ENUM
+    identity are all instead applied live by that same listener - a
+    device-registry name push for a rename, a dispatcher signal
+    (SIGNAL_INVERT_DIRECTION_UPDATED/SIGNAL_GROUP_IDENTITY_UPDATED) for
+    the other two - without ever touching the serial connection or
+    resetting every other cover's dashboard "last changed" timestamp.
+    CONF_GROUP_MEMBERS and its sibling CONF_GROUP_MEMBER_NAMES need no live
+    propagation at all: nothing outside config_flow.py ever reads either
+    back as a live value - diagnostics.py's own group diagnostics does read
+    both, but only to report the raw saved data verbatim, the same opaque
+    (member_names: human-readable) historical record described in each
+    field's own comment in const.py, not to drive any behavior that a live
+    update could affect.
     """
     if CONF_SERIAL_PORT not in entry.data:
         _LOGGER.warning(
@@ -384,41 +411,116 @@ async def async_setup_entry(
     # Fields a reload would not actually need to pick up, so persisting
     # them must not also force one (which would disconnect/rebuild every
     # cover on the hub and reset every "last changed" timestamp, not just
-    # the one blind that changed). CONF_OPEN_TIME/CONF_CLOSE_TIME are
-    # already picked up live via a dispatcher signal (calibration, via
-    # cover.py's _handle_calibration_completed). CONF_INITIAL_POSITION and
-    # CONF_LAST_CONFIRMED_POSITION are startup-only fallbacks that the same
-    # write already updating them (manual position sync / cover.py's own
-    # durable confirmed-position call sites) has, by definition, already
-    # applied live too - a reload would only make a fresh
-    # async_added_to_hass() re-read the same value the running entity
-    # already has. CONF_LAST_CALIBRATION is different again: it is
-    # diagnostics-only (diagnostics.py), with no live-entity representation
-    # that could ever go stale in the first place. Any other field change
-    # still reloads.
+    # the one blind that changed). Two different sub-categories here:
+    #
+    # - CONF_OPEN_TIME/CONF_CLOSE_TIME are already picked up live via a
+    #   dispatcher signal (calibration, via cover.py's
+    #   _handle_calibration_completed). CONF_INITIAL_POSITION and
+    #   CONF_LAST_CONFIRMED_POSITION are startup-only fallbacks that the
+    #   same write already updating them (manual position sync / cover.py's
+    #   own durable confirmed-position call sites) has, by definition,
+    #   already applied live too - a reload would only make a fresh
+    #   async_added_to_hass() re-read the same value the running entity
+    #   already has. CONF_LAST_CALIBRATION is different again: it is
+    #   diagnostics-only (diagnostics.py), with no live-entity
+    #   representation that could ever go stale in the first place. None of
+    #   these five need any active push from `_on_entry_updated` itself -
+    #   whatever already wrote them has, by construction, already applied
+    #   the live effect too.
+    #
+    # - CONF_GROUP_MEMBERS, CONF_GROUP_MEMBER_NAMES, CONF_GROUP_DEVICE_ID,
+    #   CONF_GROUP_ENUM, CONF_GROUP_NAME, and CONF_INVERT_DIRECTION have no
+    #   such existing independent mechanism. CONF_GROUP_MEMBERS,
+    #   CONF_GROUP_MEMBER_NAMES, and CONF_GROUP_NAME need none at all -
+    #   grepping the whole integration confirms nothing outside
+    #   config_flow.py ever reads any of the three back as a live value (a
+    #   group rename is now pushed from `subentry.title` directly, never
+    #   from CONF_GROUP_NAME - see the live-field pass below), the same
+    #   inert category as CONF_LAST_CALIBRATION above; CONF_GROUP_NAME is
+    #   kept in `.data` only as a record of what was typed into the form at
+    #   creation - there is no reconfigure path to rewrite it afterward
+    #   anymore, and CONF_GROUP_MEMBER_NAMES exists purely so diagnostics.py
+    #   can still name a member once CONF_GROUP_MEMBERS's own subentry_ids
+    #   no longer resolve to anything (see both fields' own comments in
+    #   const.py). The other two (CONF_GROUP_DEVICE_ID,
+    #   CONF_GROUP_ENUM) and CONF_INVERT_DIRECTION each have a live-entity
+    #   representation that genuinely would go stale without help, so
+    #   `_on_entry_updated` below actively drives their live update itself
+    #   (SIGNAL_GROUP_IDENTITY_UPDATED/SIGNAL_INVERT_DIRECTION_UPDATED
+    #   dispatcher signals) - see `_subentry_live_fields_snapshot` and the
+    #   live-field pass inside `_on_entry_updated` below. That active push
+    #   is what makes excluding them from this reload-triggering comparison
+    #   safe.
+    #
+    # Any other field change still reloads - including a blind's own
+    # CONF_COMMAND_DEVICE_ID/CONF_COMMAND_ENUM/CONF_STATUS_DEVICE_ID/
+    # CONF_STATUS_ENUM/CONF_SECONDARY_STATUS_IDENTITIES, which are genuine
+    # RF-identity corrections entangled with api.py's shared cross-entity
+    # registry, where a reload is correct, expected behavior, and
+    # CONF_MOVE_RESENDS/CONF_STOP_RESENDS/CONF_MOVE_RESEND_DELAY/
+    # CONF_STOP_RESEND_DELAY, which - unlike the identity fields above -
+    # have no registry entanglement of their own (each is read once into a
+    # single plain attribute on SchellenbergCover and passed straight
+    # through into api.py's own command calls) but are rarely-tweaked
+    # tuning values, not something worth the live-update plumbing below for
+    # fields this infrequently changed. Scoping that reload down to just the
+    # one changed subentry (instead of the whole hub) - for any of the
+    # fields in this paragraph - was investigated and rejected: Home Assistant
+    # 2026.10.4 has no subentry-scoped reload/unload primitive of its own
+    # (config_entries.py's async_reload()/async_forward_entry_setups()/
+    # async_unload_platforms() all operate on the whole entry;
+    # async_add_subentry()/async_remove_subentry()/async_update_subentry()
+    # only touch the data model, not entity lifecycle), and hand-rolling one
+    # would mean: reaching
+    # into EntityPlatform.async_remove_entity() - a private method with no
+    # supported way for an integration to obtain its own live EntityPlatform
+    # instance (Entity.async_remove() alone only marks the entity
+    # unavailable, it does not deregister it, so a freshly re-added entity
+    # with the same unique_id would then collide with one the platform still
+    # thinks is live); adding new, currently-nonexistent unregister logic to
+    # api.py's register_entity()/_registered_devices/_registered_entity_keys
+    # (designed to be populated once at setup and never cleaned up
+    # per-entity); and accepting a real, if narrow, window where an
+    # in-flight frame for that one blind would find no live registration to
+    # route to and be silently dropped while the old entity is torn down and
+    # the new one isn't registered yet. Not worth that risk for the identity
+    # fields (a deliberate, rare, manual RF re-pairing action, not a routine
+    # settings tweak) or worth the engineering effort for the resend/delay
+    # fields (safe but rarely-tweaked tuning values) - a full hub reload
+    # remains the right trade-off for all of them.
     reload_ignored_subentry_data_keys = (
         CONF_OPEN_TIME,
         CONF_CLOSE_TIME,
         CONF_LAST_CALIBRATION,
         CONF_INITIAL_POSITION,
         CONF_LAST_CONFIRMED_POSITION,
+        CONF_GROUP_MEMBERS,
+        CONF_GROUP_MEMBER_NAMES,
+        CONF_GROUP_DEVICE_ID,
+        CONF_GROUP_ENUM,
+        CONF_GROUP_NAME,
+        CONF_INVERT_DIRECTION,
     )
 
     def _subentry_reload_snapshot(
         current_entry: SchellenbergConfigEntry,
-    ) -> dict[str, tuple[str, str, str | None, dict[str, Any]]]:
+    ) -> dict[str, tuple[str, str | None, dict[str, Any]]]:
         """Build a comparable snapshot of the entry's current subentries.
 
         Used to detect whether a subentry was added, removed, or
         meaningfully changed since the last comparison, deliberately
         excluding `reload_ignored_subentry_data_keys` (see the comment
         above this function) since those fields already propagate to
-        running entities on their own.
+        running entities on their own. Deliberately excludes
+        `subentry.title` too (unlike that comment's own fields, this is
+        not a `.data` key at all, so the ignore list itself could never
+        suppress it) - a pure rename is instead handled live by the
+        device-registry push in `_on_entry_updated`'s live-field pass
+        below, and must never show up here as a reload-worthy difference.
         """
         return {
             subentry_id: (
                 subentry.subentry_type,
-                subentry.title,
                 subentry.unique_id,
                 {
                     key: value
@@ -429,20 +531,183 @@ async def async_setup_entry(
             for subentry_id, subentry in current_entry.subentries.items()
         }
 
+    class _SubentryLiveFields(NamedTuple):
+        """Per-subentry fields with their own live-update mechanism.
+
+        Snapshotted separately from `_subentry_reload_snapshot` above
+        since these fields are deliberately excluded from the
+        reload-triggering comparison (see `reload_ignored_subentry_data_keys`'s
+        own comment) and instead need to be diffed on their own, so
+        `_on_entry_updated` can push each one's new value live instead.
+        """
+
+        title: str
+        group_device_id: str | None
+        group_enum: str | None
+        invert_direction: bool
+
+    def _subentry_live_fields_snapshot(
+        current_entry: SchellenbergConfigEntry,
+    ) -> dict[str, _SubentryLiveFields]:
+        """Build a comparable snapshot of fields with their own live-update path.
+
+        group_device_id/group_enum are only ever populated for a
+        SUBENTRY_TYPE_GROUP subentry (None for a blind, which has no shared
+        group identity of its own) - mirrors cover.py's own
+        SchellenbergGroupCover setup, which only ever reads
+        CONF_GROUP_DEVICE_ID/CONF_GROUP_ENUM off a group subentry.
+        """
+        return {
+            subentry_id: _SubentryLiveFields(
+                title=subentry.title,
+                group_device_id=(
+                    str(subentry.data.get(CONF_GROUP_DEVICE_ID, "")).upper() or None
+                    if subentry.subentry_type == SUBENTRY_TYPE_GROUP
+                    else None
+                ),
+                group_enum=(
+                    str(subentry.data.get(CONF_GROUP_ENUM, "")).upper() or None
+                    if subentry.subentry_type == SUBENTRY_TYPE_GROUP
+                    else None
+                ),
+                invert_direction=bool(subentry.data.get(CONF_INVERT_DIRECTION, False)),
+            )
+            for subentry_id, subentry in current_entry.subentries.items()
+        }
+
+    def _push_subentry_rename(subentry_id: str, subentry: ConfigSubentry) -> None:
+        """Push a renamed subentry's new title straight into the device registry.
+
+        Looks up the one device already registered on `subentry_id` via
+        `async_device_on_subentry_compat` rather than reconstructing a
+        blind's `stable_device_id`/a group's `f"group_{subentry_id}"`
+        identifier scheme here too - this is simpler and avoids
+        duplicating cover.py's own device-identity fallback logic.
+        Logs at debug level and does nothing if no such device exists
+        (defensive - should not normally happen).
+
+        New name is always `subentry.title` itself, for a blind and a
+        group alike. **Fixed before release:** a group's new name used to
+        be read as `subentry.data.get(CONF_GROUP_NAME, subentry.title)`,
+        on the mistaken assumption (stated in this docstring at the time)
+        that the group flow writing `title` and `CONF_GROUP_NAME` to the
+        same value on every create/reconfigure meant the two could never
+        diverge. That assumption missed Home Assistant's own generic
+        subentry-rename action (the one a person reaches by renaming a
+        subentry directly in the UI, without going through this
+        integration's own multi-step reconfigure flow) - it only ever
+        updates `title`, never `.data`, so `CONF_GROUP_NAME` is left
+        stale precisely in the one case this function exists to handle.
+        Since `CONF_GROUP_NAME` was already present, the `subentry.title`
+        fallback never actually triggered, so a group's device name
+        silently stopped following its own renames through this path.
+        `title` is always current regardless of which rename path was
+        used, so it's now the only source read here - matching how a
+        blind (which has no separate name data key at all) already
+        worked. `cover.py`'s own group-cover setup block and
+        `SchellenbergGroupSubentryFlow.async_step_user()`'s reconfigure
+        pre-fill had the identical bug and were fixed the same way (that
+        pre-fill branch has since been removed entirely, along with the
+        rest of group reconfigure support - see
+        `SchellenbergGroupSubentryFlow`'s class docstring, second
+        "Fixed" paragraph).
+        """
+        new_name = subentry.title
+
+        for device in dr.async_entries_for_config_entry(
+            device_registry, entry.entry_id
+        ):
+            if async_device_on_subentry_compat(device, entry.entry_id, subentry_id):
+                device_registry.async_update_device(device.id, name=new_name)
+                return
+
+        _LOGGER.debug(
+            "No device registered for renamed subentry %s; skipping "
+            "device-registry name update",
+            subentry_id,
+        )
+
     known_subentries = _subentry_reload_snapshot(entry)
+    known_live_fields = _subentry_live_fields_snapshot(entry)
 
     async def _on_entry_updated(
         hass_instance: HomeAssistant, updated_entry: SchellenbergConfigEntry
     ) -> None:
-        """Reload the entry if its subentries changed since last compared.
+        """Apply live field updates, then reload the entry if still needed.
 
-        Registered as the config entry's update listener. Compares a
-        fresh `_subentry_reload_snapshot` against the one taken at the
-        last reload (or at setup) and, only on a real difference,
-        performs a full `async_reload` - disconnecting the serial port
-        and rebuilding every entity on this hub.
+        Registered as the config entry's update listener. Two independent
+        passes run on every single call:
+
+        1. A live-field pass (always runs, unconditionally - see below)
+           that diffs `_subentry_live_fields_snapshot` against the one
+           taken at the last call and, for each subentry present in both
+           snapshots, pushes a renamed title straight into the device
+           registry and/or dispatches SIGNAL_GROUP_IDENTITY_UPDATED /
+           SIGNAL_INVERT_DIRECTION_UPDATED for the one live entity that
+           cares. A subentry missing from either snapshot is skipped: one
+           only in the new snapshot is brand new and already gets its
+           correct values from entity construction on the reload that
+           adding it unconditionally triggers anyway (see pass 2); one
+           only in the old snapshot is being removed and needs no live
+           update.
+        2. The existing reload-decision pass: compares a fresh
+           `_subentry_reload_snapshot` against the one taken at the last
+           reload (or at setup) and, only on a real difference, performs a
+           full `async_reload` - disconnecting the serial port and
+           rebuilding every entity on this hub.
+
+        Pass 1 always runs even when pass 2 also triggers a reload on the
+        same call (e.g. a single `async_step_edit` form submission can
+        change both a blind's title/invert_direction AND its command
+        identity at once) - the device-registry push / dispatcher signal
+        is redundant-but-harmless in that case, since the reload that
+        follows rebuilds the entity from the current subentry data anyway
+        and arrives at the exact same values. Never skip pass 1 just
+        because pass 2 is also about to reload.
         """
-        nonlocal known_subentries
+        nonlocal known_subentries, known_live_fields
+
+        current_live_fields = _subentry_live_fields_snapshot(updated_entry)
+        for subentry_id, current_fields in current_live_fields.items():
+            previous_fields = known_live_fields.get(subentry_id)
+            if previous_fields is None:
+                continue
+            subentry = updated_entry.subentries.get(subentry_id)
+            if subentry is None:
+                continue
+
+            if current_fields.title != previous_fields.title:
+                _push_subentry_rename(subentry_id, subentry)
+
+            if (
+                subentry.subentry_type == SUBENTRY_TYPE_GROUP
+                and (
+                    current_fields.group_device_id != previous_fields.group_device_id
+                    or current_fields.group_enum != previous_fields.group_enum
+                )
+                and current_fields.group_device_id is not None
+                and current_fields.group_enum is not None
+            ):
+                async_dispatcher_send(
+                    hass_instance,
+                    SIGNAL_GROUP_IDENTITY_UPDATED,
+                    subentry_id,
+                    current_fields.group_device_id,
+                    current_fields.group_enum,
+                )
+
+            if (
+                subentry.subentry_type == SUBENTRY_TYPE_BLIND
+                and current_fields.invert_direction != previous_fields.invert_direction
+            ):
+                async_dispatcher_send(
+                    hass_instance,
+                    SIGNAL_INVERT_DIRECTION_UPDATED,
+                    subentry_id,
+                    current_fields.invert_direction,
+                )
+        known_live_fields = current_live_fields
+
         current_subentries = _subentry_reload_snapshot(updated_entry)
         if current_subentries != known_subentries:
             _LOGGER.info(

@@ -245,6 +245,43 @@
         "command_test_successful": "Der Motorbefehlstest war erfolgreich.",
         "device_not_found": "Das ausgewählte Gerät konnte nicht gefunden werden. Bitte starten Sie diesen Schritt erneut."
       }
+    },
+    "group": {
+      "entry_type": "Gruppe",
+      "initiate_flow": {
+        "user": "Gerätegruppe hinzufügen"
+      },
+      "step": {
+        "user": {
+          "title": "Gerätegruppe hinzufügen",
+          "description": "Erstellt ein Cover, das mit einem einzigen Funktelegramm mehrere bereits gekoppelte Rollläden in Home Assistant gleichzeitig bewegt. In den nächsten Schritten werden die zugehörigen Rollläden ausgewählt und anschließend jedem Motor ein neuer gemeinsamer Kanal direkt angelernt.",
+          "data": {
+            "group_name": "Gruppenname"
+          }
+        },
+        "members": {
+          "title": "Zugehörige Rollläden auswählen",
+          "description": "Wählen Sie die Rollläden aus, die diese Gruppe gemeinsam bewegen soll. Wählen Sie hier mindestens zwei Rollläden aus. Jeder hier ausgewählte Rollladen bekommt den gemeinsamen Kanal dieser Gruppe im nächsten Schritt angelernt. Home Assistant entfernt den eigenen, individuellen Eintrag jedes hier ausgewählten Rollladens in dem Moment, in dem Sie auf Weiter klicken, da es danach nicht überprüfen kann, welche Motoren ihre alte Kopplung tatsächlich behalten haben.",
+          "data": {
+            "group_members": "Zugehörige Rollläden"
+          }
+        },
+        "teach": {
+          "title": "Gemeinsamen Gerätekanal anlernen",
+          "description": "Wird der Motor von {member_name} über seine eigene Programmiertaste in den Programmiermodus versetzt, ersetzt das die bestehende Kopplung. Über die Programmiertaste einer bereits gekoppelten Fernbedienung, gefolgt von einem Stopp-Befehl an den Motor, kann sie stattdessen erhalten bleiben - allerdings nur am Motor selbst. Versetzen Sie jetzt den Motor von {member_name} in den Programmiermodus, stellen Sie sicher, dass sich kein anderer Motor gleichzeitig im Programmiermodus befindet, und klicken Sie dann auf Weiter.\nSie lernen gleich den Motor {current} von {total} an.",
+          "submit": "Weiter"
+        }
+      },
+      "error": {
+        "required": "Dieses Feld ist erforderlich.",
+        "group_needs_two_members": "Wählen Sie mindestens zwei Rollläden aus für diese Gruppe.",
+        "group_no_free_channel": "Jeder verfügbare gemeinsame Kanal (01-0F) wird bereits von einer anderen Gruppe auf diesem Hub verwendet. Entfernen oder führen Sie eine bestehende Gruppe zusammen, bevor Sie eine weitere Gruppe erstellen.",
+        "group_hub_id_unavailable": "Die Hardware-Kennung des USB-Sticks konnte nicht gelesen werden. Verbinden Sie erneut den USB-Stick oder starten Sie Home Assistant neu.",
+        "group_teach_timeout": "Es hat kein Motor innerhalb des Zeitlimits reagiert. Stellen Sie sicher, dass sich der Motor von {member_name} im Programmiermodus befindet, und versuchen Sie es erneut."
+      },
+      "abort": {
+        "pairing_interrupted_by_disconnect": "Die Kopplung wurde unterbrochen, weil die Verbindung zum USB-Stick während des Wartens auf eine Antwort zurückgesetzt oder neu geladen wurde. Bitte versuchen Sie es erneut."
+      }
     }
   },
   "options": {

@@ -34,6 +34,19 @@ PLATFORMS = [Platform.COVER, Platform.SENSOR, Platform.SWITCH]
 # Subentry types
 SUBENTRY_TYPE_HUB = "hub"
 SUBENTRY_TYPE_BLIND = "blind"
+# A group cover - one entity that sends a single RF command to move
+# several already-paired shutters at once, via a shared (device_id, enum)
+# channel this integration's own teach flow (SchellenbergGroupSubentryFlow
+# in config_flow.py) teaches directly to their motors as an extra remote
+# channel, shaped like - but independent of - a Schellenberg remote's own
+# physical "group key" (see GimpArm/schellenberg_usb#117 and that flow's
+# own docstring for the full redesign history).
+# Deliberately a second, separate subentry type rather than a variant of
+# SUBENTRY_TYPE_BLIND: a group cover has no calibration, no travel-time
+# tracking, and no position of its own (see cover.py's SchellenbergGroupCover),
+# none of which SchellenbergPairingSubentryFlow's own much larger flow is
+# built to skip.
+SUBENTRY_TYPE_GROUP = "group"
 
 # Configuration keys
 CONF_SERIAL_PORT = "serial_port"
@@ -47,6 +60,40 @@ CONF_STATUS_ENUM = "status_enum"
 CONF_SECONDARY_STATUS_IDENTITIES = "secondary_status_identities"
 CONF_STATUS_IDENTITY_SOURCE = "status_identity_source"
 CONF_LAST_CALIBRATION = "last_calibration"
+# SUBENTRY_TYPE_GROUP's own subentry data keys - see
+# SchellenbergGroupSubentryFlow.async_step_user() (config_flow.py) and
+# SchellenbergGroupCover (cover.py).
+CONF_GROUP_NAME = "group_name"
+# Each entry is a blind subentry's own subentry_id - not a (device_id,
+# enum) identity - chosen so this list would survive a member being
+# re-paired onto a different RF channel later, the same way a blind's own
+# unique_id already does (see cover.py's async_setup_entry() and its
+# legacy-unique_id migration, which keys a blind's entity identity off its
+# stable blind_id/subentry_id rather than its current RF device_id/enum).
+# That benefit no longer applies in practice: SchellenbergGroupSubentryFlow.
+# async_step_members() (config_flow.py) removes each selected member's own
+# blind subentry the moment it joins a group, so every id saved here stops
+# resolving to anything live from that point on - an opaque historical
+# record on its own. CONF_GROUP_MEMBER_NAMES just below exists specifically
+# to keep that record human-readable despite that; diagnostics.py's own
+# group diagnostics reads both together.
+CONF_GROUP_MEMBERS = "group_members"
+# Each selected member's own subentry title, captured by async_step_members()
+# into self._teach_member_names (see that method's own docstring for why -
+# the same capture async_step_teach() already relies on to name a motor
+# whose subentry is already gone) and persisted here by _finish() under the
+# same subentry_id key CONF_GROUP_MEMBERS uses, purely so diagnostics.py's
+# own group diagnostics can still show a meaningful name once that subentry
+# no longer exists to look its title up from. Never read back live for any
+# other reason - same inert category as CONF_GROUP_MEMBERS itself. May be
+# missing an entry for a given member id in the same rare external-deletion
+# race CONF_GROUP_MEMBERS's own consumers already tolerate (see
+# async_step_teach()'s own docstring) - diagnostics.py's own group
+# diagnostics falls back to None for that member's name rather than raising
+# or hiding the member (see _group_diagnostics()'s own docstring).
+CONF_GROUP_MEMBER_NAMES = "group_member_names"
+CONF_GROUP_DEVICE_ID = "group_device_id"
+CONF_GROUP_ENUM = "group_enum"
 STATUS_IDENTITY_SOURCE_CALIBRATION = "calibration"
 STATUS_IDENTITY_SOURCE_REMOTE_DISCOVERY = "remote_discovery"
 STATUS_IDENTITY_SOURCE_MANUAL = "manual"
@@ -142,6 +189,52 @@ SIGNAL_MANUAL_POSITION_SYNC = f"{DOMAIN}_manual_position_sync"
 # handling, right next to this one) and from "ss" status frames; not
 # every device sends them (see docs/motor-position.md).
 SIGNAL_MOTOR_POSITION = f"{DOMAIN}_motor_position"
+# Broadcast when an incoming "ss" frame is recognized as a group-key
+# press (see api.py's _find_group_registrations()) rather than an exact
+# (device_id, enum) match: a Schellenberg remote's group key reuses the
+# remote's own sender device_id with a different enum - the channel
+# enum's high nibble cleared (e.g. 0x23/0x33 -> 0x03), confirmed on two
+# independent real remotes (see GimpArm/schellenberg_usb#117) - to move
+# every motor taught to that remote with one RF frame. Keyed by each
+# matching cover's own registered (device_id, enum) identity, exactly
+# like SIGNAL_DEVICE_EVENT, so cover.py can route it to whichever
+# handler a direct, non-group frame on that same identity would use:
+# _handle_event() - full position tracking, same as a direct primary
+# frame gets - when the matched identity is this cover's own primary
+# one, _handle_secondary_activity() when it is a secondary one - not a
+# uniformly more limited path, since a group-key press is always a
+# cleanly decodable up/down/stop command and so takes that method's own
+# full-tracking branch too, just labeled differently in diagnostics (see
+# async_added_to_hass()'s own comment in cover.py for the full
+# reasoning). Deliberately a separate signal from SIGNAL_DEVICE_EVENT,
+# not a second subscription under the frame's own raw (device_id,
+# group_enum) identity, so a group frame can never be misrouted to a
+# cover's _handle_event() primary handler merely because that cover's
+# own real enum happens to equal this remote's group enum.
+SIGNAL_GROUP_DEVICE_EVENT = f"{DOMAIN}_group_device_event"
+# Fired by __init__.py's _on_entry_updated() itself (not from config_flow.py)
+# when a group subentry's CONF_GROUP_DEVICE_ID/CONF_GROUP_ENUM change, so the
+# one live SchellenbergGroupCover entity for that subentry can update its
+# cached identity without a full hub reload. Keyed by the changed subentry's
+# subentry_id (payload: subentry_id, device_id, enum) rather than by RF
+# identity like SIGNAL_DEVICE_EVENT/SIGNAL_CALIBRATION_COMPLETED are: those
+# originate from the serial protocol layer, where the RF identity is all
+# that is known, but this signal originates from a diff of config-flow
+# subentry data, where the subentry_id is already on hand and lets the
+# listening entity (which already stores its own `_subentry_id`) match by
+# exact identity instead of re-deriving any device/command-identity
+# fallback chain.
+SIGNAL_GROUP_IDENTITY_UPDATED = f"{DOMAIN}_group_identity_updated"
+# Fired by __init__.py's _on_entry_updated() itself (not from
+# config_flow.py) when a blind subentry's CONF_INVERT_DIRECTION changes, so
+# the one live SchellenbergCover entity for that subentry can update its
+# cached invert flag without a full hub reload. Keyed by subentry_id
+# (payload: subentry_id, invert_direction) for the same reason as
+# SIGNAL_GROUP_IDENTITY_UPDATED above - the change originates from a
+# config-flow subentry-data diff, not from the serial protocol layer, so
+# subentry_id is both the natural key and already stored on the listening
+# entity (`_config_subentry_id`).
+SIGNAL_INVERT_DIRECTION_UPDATED = f"{DOMAIN}_invert_direction_updated"
 
 
 # Services
@@ -422,6 +515,11 @@ VERIFY_TIMEOUT = 5  # seconds to wait for verification response
 PAIRING_TIMEOUT = 120  # seconds to wait for pairing response
 PAIRING_DEVICE_ENUM_START = 0x10  # Start from 0x10 for new devices
 STATUS_DISCOVERY_TIMEOUT = 45  # seconds to capture original-remote frames
+# A group's shared channel is now taught directly to each member motor by
+# this stick (SchellenbergGroupSubentryFlow.async_step_teach(),
+# config_flow.py), the same way an individual blind's own first pairing
+# is - no separate capture timeout of its own: each per-member teach
+# attempt reuses api.pair_device_and_wait()'s own PAIRING_TIMEOUT above.
 
 # Calibration constants
 #

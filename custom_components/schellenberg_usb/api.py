@@ -38,6 +38,7 @@ from .const import (
     PAIRING_TIMEOUT,
     SIGNAL_DEVICE_EVENT,
     SIGNAL_DEVICE_EVENT_CAPTURE,
+    SIGNAL_GROUP_DEVICE_EVENT,
     SIGNAL_MANUAL_POSITION_SYNC,
     SIGNAL_MOTOR_POSITION,
     SIGNAL_STICK_STATUS_UPDATED,
@@ -49,6 +50,7 @@ from .const import (
 )
 from .identities import (
     StatusIdentity,
+    enum_reduces_to_group_enum,
     normalize_status_identities,
     normalize_status_identity,
     summarize_status_discovery_frames,
@@ -903,6 +905,79 @@ class SchellenbergUsbApi:
             oldest_identity = next(iter(self._last_received_messages))
             del self._last_received_messages[oldest_identity]
 
+    def _find_group_registrations(
+        self,
+        device_id: str,
+        enum: str,
+        *,
+        exclude_identity: StatusIdentity | None = None,
+    ) -> list[tuple[StatusIdentity, _StatusIdentityRegistration]]:
+        """Return every (identity, registration) a group-key frame covers.
+
+        A Schellenberg remote's group key moves every motor taught to it
+        with one RF frame, reusing the remote's own sender device_id but a
+        different enum than any of its individual channels - confirmed on
+        two independent real remotes (GimpArm/schellenberg_usb#117): the
+        channel enum's high nibble cleared (0x23 -> 0x03, 0x33 -> 0x03),
+        matching Hypfer's own notes (0x11..0x51 -> 0x01). Matches any
+        registration sharing this exact device_id whose own enum reduces,
+        in this way, to this frame's enum (see enum_reduces_to_group_enum()
+        in identities.py), regardless of whether that registration is primary
+        or secondary: the whole point of a group key is moving several
+        motors (possibly more than one registered under this device_id)
+        with a single press.
+
+        A group-key frame and an ordinary single-channel frame at the same
+        literal enum value are genuinely ambiguous on the wire - the
+        protocol has no way to tell them apart from the frame's own bytes
+        alone, since a group enum is always itself a value some channel
+        could coincidentally be paired at too (e.g. a real enum-03 cover
+        existing alongside a real enum-23 cover under the same device_id:
+        the group frame for the latter is byte-for-byte what an ordinary
+        enum-03 frame would look like). This is resolved the same way two
+        *secondary* status identities are already allowed to collide today
+        (see config_flow.py's pairing edit step, where only a blind's
+        primary status identity is cross-checked against other subentries
+        via the "already_configured" error - a secondary identity shared by
+        two different blinds is accepted, and HA's dispatcher then
+        genuinely delivers the same signal to every one of their
+        subscriptions): rather than silently dropping one side, every
+        possible interpretation is kept and dispatched. Concretely, this is
+        now called *unconditionally* for every "ss" frame (not just once an
+        exact (device_id, enum) lookup has missed). The exact-matched
+        identity (if any) is excluded via exclude_identity so it is not
+        double-reported here on top of being handled as that match: an
+        exact-match cover is always still treated as itself (see
+        _handle_message()'s own `registration` lookup), while any *other*
+        cover sharing the reduced enum under this device_id still receives
+        the group event too.
+        Previously this was only ever consulted once the exact lookup had
+        already failed, which meant a cover that happened to be paired at
+        exactly the reduced enum value silently absorbed a real group-key
+        frame as an ordinary frame of its own, and no other member sharing
+        that device_id ever saw it - no error, no log anomaly, just a
+        missing event for every other real group member.
+
+        Returns the matched identity alongside each registration (not just
+        the registration) because that identity - not registration.
+        command_device_id/command_enum, which can legitimately differ for
+        a secondary status identity - is what cover.py's own group-event
+        subscription in async_added_to_hass() is keyed to, mirroring how
+        SIGNAL_DEVICE_EVENT is already keyed to it for a primary/secondary
+        frame.
+        """
+        try:
+            int(enum, 16)
+        except ValueError:
+            return []
+        return [
+            (identity, registration)
+            for identity, registration in self._registered_entity_keys.items()
+            if identity[0] == device_id
+            and identity != exclude_identity
+            and enum_reduces_to_group_enum(identity[1], enum)
+        ]
+
     @callback
     def _handle_message(self, message: str) -> None:
         """Parse and dispatch one line of text received from the stick.
@@ -1174,8 +1249,36 @@ class SchellenbergUsbApi:
                 normalized_command = command.upper()
                 identity = (normalized_device_id, normalized_device_enum)
                 registration = self._registered_entity_keys.get(identity)
+                # Called unconditionally - never gated on the exact-identity
+                # lookup above having missed - with `identity` itself
+                # excluded so an exact match is never also reported here as
+                # a group match of itself. See _find_group_registrations()'s
+                # own docstring for why this must run even when `identity`
+                # matched exactly: a group enum can coincidentally equal
+                # another, genuinely different cover's own registered enum,
+                # and that other cover must still receive this group event.
+                # Each entry pairs a *different* cover's own registered
+                # identity with its registration; a single group frame can
+                # legitimately match more than one (several motors taught
+                # to the same remote).
+                group_registrations = self._find_group_registrations(
+                    normalized_device_id,
+                    normalized_device_enum,
+                    exclude_identity=identity,
+                )
                 interpretation = _interpret_status_command(normalized_command)
-                if registration is not None and interpretation == "stop":
+                # The stop/move confirmation bookkeeping below is keyed by
+                # command identity, not status identity (see each dict's
+                # own comment in __init__), and applies identically
+                # whether this frame matched exactly (registration) or as
+                # a group key (group_registrations) - a group frame is
+                # just as real evidence that each of those motors actually
+                # stopped/started moving as its own individual channel's
+                # frame would be.
+                confirmation_targets = (
+                    [registration] if registration is not None else []
+                ) + [reg for _, reg in group_registrations]
+                if interpretation == "stop":
                     # Real-world evidence this blind's motor has actually
                     # stopped, independent of and often well after the
                     # stick's own one-hop accept for whichever write this
@@ -1186,10 +1289,11 @@ class SchellenbergUsbApi:
                     # syncs above, since a resend is sent (and so must be
                     # matched here) by command identity, regardless of
                     # which status identity actually reported it.
-                    self._stop_confirmed_at[
-                        (registration.command_device_id, registration.command_enum)
-                    ] = time.monotonic()
-                elif registration is not None and interpretation in ("open", "close"):
+                    for target in confirmation_targets:
+                        self._stop_confirmed_at[
+                            (target.command_device_id, target.command_enum)
+                        ] = time.monotonic()
+                elif interpretation in ("open", "close"):
                     # Same idea as the stop branch just above, but for a
                     # move: real-world evidence this blind's motor has
                     # actually started moving in this exact direction,
@@ -1209,18 +1313,21 @@ class SchellenbergUsbApi:
                     # compared directly against the same action value the
                     # resend loop already carries, with no reverse lookup
                     # back from "open"/"close" to a command needed.
-                    self._move_echo_confirmed_at[
-                        (
-                            registration.command_device_id,
-                            registration.command_enum,
-                            normalized_command,
-                        )
-                    ] = time.monotonic()
+                    for target in confirmation_targets:
+                        self._move_echo_confirmed_at[
+                            (
+                                target.command_device_id,
+                                target.command_enum,
+                                normalized_command,
+                            )
+                        ] = time.monotonic()
                 identity_role = (
                     "primary"
                     if registration is not None and registration.primary
                     else "secondary"
                     if registration is not None
+                    else "group"
+                    if group_registrations
                     else "unmatched"
                 )
                 position_tracking = bool(
@@ -1235,7 +1342,7 @@ class SchellenbergUsbApi:
                     "command": normalized_command,
                     "time": dt_util.now().strftime("%H:%M:%S"),
                     "sequence": self._last_received_sequence,
-                    "matched": registration is not None,
+                    "matched": registration is not None or bool(group_registrations),
                     "identity_role": identity_role,
                     "interpreted_command": interpretation,
                     "position_tracking": position_tracking,
@@ -1292,16 +1399,7 @@ class SchellenbergUsbApi:
                         # caller handle persistence
                         return
 
-                if registration is None:
-                    _LOGGER.debug(
-                        "Received device_id=%s enum=%s cmd=%s matched=False "
-                        "interpreted=%s; no cover has this status identity",
-                        normalized_device_id,
-                        normalized_device_enum,
-                        normalized_command,
-                        interpretation,
-                    )
-                else:
+                if registration is not None:
                     _LOGGER.debug(
                         "Received device_id=%s enum=%s cmd=%s matched=True entity=%s "
                         "identity_role=%s interpreted=%s position_tracking=%s",
@@ -1313,12 +1411,127 @@ class SchellenbergUsbApi:
                         interpretation,
                         position_tracking,
                     )
+                if group_registrations:
+                    # Logged independently of the exact-match branch above,
+                    # not as an elif: the two are no longer mutually
+                    # exclusive - an exact match and one or more other
+                    # covers coincidentally sharing this frame's reduced
+                    # enum under the same device_id can both be true of the
+                    # same frame at once (see _find_group_registrations()'s
+                    # own docstring).
+                    _LOGGER.debug(
+                        "Received device_id=%s enum=%s cmd=%s matched=True "
+                        "entities=%s identity_role=%s interpreted=%s; group-key "
+                        "frame (enum reduces to a registered channel's own "
+                        "enum with its high nibble cleared)",
+                        normalized_device_id,
+                        normalized_device_enum,
+                        normalized_command,
+                        [reg.entity_name for _, reg in group_registrations],
+                        identity_role,
+                        interpretation,
+                    )
+                if registration is None and not group_registrations:
+                    _LOGGER.debug(
+                        "Received device_id=%s enum=%s cmd=%s matched=False "
+                        "interpreted=%s; no cover has this status identity",
+                        normalized_device_id,
+                        normalized_device_enum,
+                        normalized_command,
+                        interpretation,
+                    )
 
                 if registration is not None:
                     async_dispatcher_send(
                         self.hass,
                         f"{SIGNAL_DEVICE_EVENT}_{normalized_device_id}_"
                         f"{normalized_device_enum}",
+                        normalized_command,
+                    )
+                # A single cover can legitimately own two of the entries in
+                # group_registrations at once - its primary identity and one
+                # of its own secondary identities can each independently
+                # reduce to this frame's group enum (found in review: e.g.
+                # primary enum 0x33 and secondary enum 0x53 both reduce to
+                # group enum 0x03). Dispatching both signals would fire that
+                # one cover's _handle_event() *and* _handle_secondary_
+                # activity() for the very same incoming frame -
+                # cover.py's own _has_live_tracking_in_direction() dedup
+                # still keeps the actual tracked move correct either way,
+                # but _apply_decoded_event() unconditionally relabels
+                # self._position_source_kind/self._position_update_source on
+                # every call, so the second (secondary) call would silently
+                # overwrite the first (primary) call's diagnostics label -
+                # a genuine primary-identity group match would then read as
+                # "secondary identity activity". Skipping the secondary
+                # signal for any entity whose primary identity is also a
+                # group match here avoids that clobber at the source,
+                # without touching the (correct) tracking/resend-dedup
+                # logic itself.
+                # Keyed by (command_device_id, command_enum) - each
+                # cover's own stable registered identity - rather than
+                # entity_name: a display name is user-editable free text,
+                # not unique (two covers can share a title, especially
+                # right after a rename - which no longer reloads the hub,
+                # see the rename fix elsewhere in this release - until a
+                # restart refreshes every registration's own cached
+                # entity_name), so keying this dedup by name risked
+                # dropping a *different* cover's own group signal purely
+                # because it happened to share a title with the one
+                # already matched on its primary identity.
+                primary_matched_commands = {
+                    (reg.command_device_id, reg.command_enum)
+                    for _, reg in group_registrations
+                    if reg.primary
+                }
+                # The exact match above (`registration`) is excluded from
+                # group_registrations itself (see exclude_identity=identity
+                # further up), so a cover whose *primary* identity matched
+                # this frame exactly - while one of its own secondary
+                # identities separately reduces to it and so lands inside
+                # group_registrations - would otherwise be invisible to the
+                # dedup set above entirely, since group_registrations never
+                # contains this cover's primary entry to find. Add it here
+                # too, or exactly the clobber this dedup exists to prevent
+                # happens anyway: _handle_event() already ran for the exact
+                # primary match, then the still-undeduplicated secondary
+                # entry would fire _handle_secondary_activity() right after
+                # it for the same cover and the same frame.
+                if registration is not None and registration.primary:
+                    primary_matched_commands.add(
+                        (registration.command_device_id, registration.command_enum)
+                    )
+                for group_identity, group_registration in group_registrations:
+                    if (
+                        not group_registration.primary
+                        and (
+                            group_registration.command_device_id,
+                            group_registration.command_enum,
+                        )
+                        in primary_matched_commands
+                    ):
+                        continue
+                    # Dispatched per matched cover's own registered
+                    # identity (not this frame's own raw device_id/enum,
+                    # which is the remote's group enum, not any cover's
+                    # real one), on a signal deliberately separate from
+                    # SIGNAL_DEVICE_EVENT just above. cover.py's own
+                    # subscription to this signal does route a primary-
+                    # identity match to _handle_event() - full tracking,
+                    # same as a direct primary frame gets - but only once
+                    # it has actually matched a real cover's own
+                    # registered identity here; it is never dispatched on
+                    # SIGNAL_DEVICE_EVENT itself (the one direct frames
+                    # use), which is what SIGNAL_GROUP_DEVICE_EVENT's own
+                    # comment in const.py means by "never misrouted" - a
+                    # different cover that merely happens to share this
+                    # remote's group enum as its own real channel enum
+                    # must never have ITS _handle_event() fired for a
+                    # frame that was never really addressed to it.
+                    async_dispatcher_send(
+                        self.hass,
+                        f"{SIGNAL_GROUP_DEVICE_EVENT}_{group_identity[0]}_"
+                        f"{group_identity[1]}",
                         normalized_command,
                     )
                 # Also broadcast on the capture-wide signal while a status-
@@ -1547,15 +1760,22 @@ class SchellenbergUsbApi:
         """Stop capture and return grouped candidates plus raw phase-labelled frames.
 
         exclude_device_ids: forwarded as-is to summarize_status_discovery_
-        frames() - see its own docstring. Empty by default, so the one
-        async_discover_status_identities() call site (config_flow.py's
-        async_step_discover_status) is unaffected (that flow deliberately
-        never scopes this - overwriting an existing identity is its whole
-        point); only the calibration flow
-        (options_flow_calibration.py's _finish_calibration_capture())
-        currently passes a real set, to keep a different, already-paired
-        blind's own ordinary movement during the capture window from
-        outscoring the blind actually being worked on.
+        frames() - see its own docstring. Empty by default, so async_
+        discover_status_identities()'s own sole remaining call site
+        (config_flow.py's SchellenbergPairingSubentryFlow.async_step_
+        discover_status) is unaffected - that method's own signature has
+        no parameter to forward a real set through, and overwriting an
+        existing identity is Discover status's whole point anyway, so it
+        has no need to scope this. (SchellenbergGroupSubentryFlow no
+        longer calls this method at all - its own group identity is now
+        taught directly via pair_device_and_wait(), not captured by
+        listening; see that flow's own class docstring in config_flow.py
+        for why.) Only the calibration flow (options_flow_calibration.py's
+        _finish_calibration_capture()) currently passes a real set,
+        calling this method directly rather than through
+        async_discover_status_identities(), to keep a different,
+        already-paired blind's own ordinary movement during the capture
+        window from outscoring the blind actually being worked on.
         """
         frames = list(self._status_discovery_frames or [])
         started_at = self._status_discovery_started_at
@@ -1650,8 +1870,38 @@ class SchellenbergUsbApi:
                 return payload
         return None
 
-    async def pair_device_and_wait(self) -> tuple[str, str] | None:
-        """Put the stick into pairing mode and wait for a device to pair."""
+    async def pair_device_and_wait(
+        self, device_enum: str | None = None
+    ) -> tuple[str, str] | None:
+        """Put the stick into pairing mode and wait for a device to pair.
+
+        device_enum: when given, teaches this specific enum to whatever
+        motor responds, instead of reserving a fresh one via
+        initialize_next_device_enum(). The sole caller that passes this is
+        the group-cover teach flow (SchellenbergGroupSubentryFlow in
+        config_flow.py): its async_step_members() reserves one shared
+        enum up front via identities.reserve_group_enum() - from the
+        0x01-0x0F range set aside for group channels, never a value
+        initialize_next_device_enum() itself would ever hand out - and its
+        async_step_teach() then calls this method once per selected
+        member motor, teaching
+        that same enum to each in turn rather than letting every call
+        reserve its own unique one the way an ordinary individual-blind
+        pairing does. Everything below this point - the teach_60/finish_40
+        sequence, the pairing-candidate wait, the "no unteach" one-way
+        nature of what gets transmitted - is identical either way; only
+        which enum gets taught differs.
+
+        Like an ordinary individual pairing, this has no way to confirm
+        *which* physical motor answered beyond the device actually
+        responding at all (the "sl" acknowledgement reports this stick's
+        own identity being learned, not the motor's - see get_device_id()/
+        hub_id's own docstring - so it cannot distinguish one physical
+        motor from another in listening/pairing mode at the same time).
+        The caller is responsible for making sure only the intended motor
+        is in program mode for each call, exactly as the first-time
+        pairing flow already requires and documents.
+        """
         # Reset unconditionally, before any early return below, so this
         # call's own outcome is never contaminated by a previous attempt's
         # - see pairing_interrupted_by_disconnect's own docstring.
@@ -1667,7 +1917,9 @@ class SchellenbergUsbApi:
             )
             return None
 
-        device_enum = self.initialize_next_device_enum()
+        device_enum = (
+            self.initialize_next_device_enum() if device_enum is None else device_enum
+        )
         pair_command = f"{CMD_TRANSMIT}{device_enum}9{CMD_PAIR}0000"
         finish_pair_command = f"{CMD_TRANSMIT}{device_enum}9{CMD_ALLOW_PAIRING}0000"
         _LOGGER.info(
@@ -2106,6 +2358,12 @@ class SchellenbergUsbApi:
         # blocking a new command regardless.
         self._last_transmit_source = source
 
+        # Deliberately no device_id in this payload: this stick always
+        # transmits under its own fixed hardware identity (hub_id), never
+        # anything passed in here - the `device_id` parameter above is
+        # logging-only, so the motor on the other end only ever sees
+        # "this stick's sender ID + this enum", regardless of which
+        # entity issued the command.
         raw_payload = f"{CMD_TRANSMIT}{normalized_enum}9{action}0000"
         _LOGGER.log(
             visible_level,
@@ -3493,7 +3751,25 @@ class SchellenbergUsbApi:
 
     @property
     def hub_id(self) -> str | None:
-        """Return the hub device ID."""
+        """Return the hub's own fixed RF sender identity.
+
+        Queried once via get_device_id() right after connecting (see
+        start_connecting()) and cached here for the life of the
+        connection. This is the one identity this stick ever transmits
+        under - control_blind()'s own movement payload and
+        pair_device_and_wait()'s own teach payload both carry only an
+        enum, never a device_id (see control_blind()'s own comment above
+        its payload line for why), so every command this stick sends
+        necessarily goes out as "this ID + whichever enum". A freshly
+        paired blind's own command_device_id is this same value for
+        exactly that reason - it is this stick's identity being recorded,
+        not anything unique to the motor that answered - and the
+        group-cover teach flow (SchellenbergGroupSubentryFlow.async_step_
+        members() in config_flow.py) reads this property directly for the
+        same reason, rather than
+        trusting a per-motor "sl" acknowledgement to tell two different
+        motors apart.
+        """
         return self._hub_id
 
     @property

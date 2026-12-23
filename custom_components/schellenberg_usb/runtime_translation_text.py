@@ -66,6 +66,7 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "primary status {primary_status_text}, "
             "secondary statuses {secondary_count})"
         ),
+        "device_model_group": "Group cover",
         "command_not_sent": "the command was not sent",
         "block_disconnected": "the serial stick is disconnected",
         "block_transport_unavailable": "the serial transport is unavailable",
@@ -245,6 +246,7 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "primärer Status {primary_status_text}, "
             "sekundärer Status {secondary_count})"
         ),
+        "device_model_group": "Gruppen-Cover",
         "command_not_sent": "der Befehl wurde nicht gesendet",
         "block_disconnected": "der USB-Stick ist nicht verbunden",
         "block_transport_unavailable": "die serielle Verbindung ist nicht verfügbar",
@@ -440,6 +442,7 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "estado principal {primary_status_text}, "
             "estados secundarios {secondary_count})"
         ),
+        "device_model_group": "Persiana de grupo",
         "command_not_sent": "el comando no se envió",
         "block_disconnected": "el stick USB está desconectado",
         "block_transport_unavailable": "la conexión serie no está disponible",
@@ -632,6 +635,7 @@ _RUNTIME_TRANSLATION_TEXT: dict[str, dict[str, str]] = {
             "statut principal {primary_status_text}, "
             "statuts secondaires {secondary_count})"
         ),
+        "device_model_group": "Volet de groupe",
         "command_not_sent": "la commande n'a pas été envoyée",
         "block_disconnected": "la clé USB n'est pas connectée",
         "block_transport_unavailable": "la liaison série n'est pas disponible",
@@ -824,6 +828,7 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "secondary": "sekundär",
         "unmatched": "nicht zugeordnet",
         "none": "keine",
+        "group": "gruppe",
         "bootloader": "Bootloader",
         "initial": "Initial",
         "listening": "Empfangsbereit",
@@ -911,6 +916,7 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "secondary": "secundaria",
         "unmatched": "sin asignar",
         "none": "ninguna",
+        "group": "grupo",
         "bootloader": "Bootloader",
         "initial": "Inicial",
         "listening": "Escuchando",
@@ -1001,6 +1007,7 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "secondary": "secondaire",
         "unmatched": "non associée",
         "none": "aucune",
+        "group": "groupe",
         "bootloader": "Bootloader",
         "initial": "Initial",
         "listening": "À l'écoute",

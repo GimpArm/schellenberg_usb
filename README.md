@@ -44,6 +44,8 @@ Please keep these limitations in mind:
 - Automatic travel-time calibration
 - Status identity discovery during calibration
 - Guided **Capture remote-control signals** action
+- Recognizes a remote's own group-key button press for position tracking on every shutter it moves
+- Group cover to move several already-paired shutters with one command, teaching a shared channel directly to each motor
 - Support for secondary RF identities
 - Estimated position tracking
 - Manual position sync: fully open, fully closed, or any value from 0–100%

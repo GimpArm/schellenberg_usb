@@ -245,6 +245,43 @@
         "command_test_successful": "La prueba de comando del motor se ha realizado correctamente.",
         "device_not_found": "No se ha podido encontrar el dispositivo seleccionado. Inicie este paso de nuevo."
       }
+    },
+    "group": {
+      "entry_type": "Grupo",
+      "initiate_flow": {
+        "user": "Añadir grupo de dispositivos"
+      },
+      "step": {
+        "user": {
+          "title": "Añadir grupo de dispositivos",
+          "description": "Crea una persiana de grupo que envía un único comando de RF para mover a la vez varias persianas ya emparejadas en Home Assistant. Los siguientes pasos permiten elegir las persianas miembro y luego enseñar un nuevo canal compartido directamente al motor de cada una.",
+          "data": {
+            "group_name": "Nombre del grupo"
+          }
+        },
+        "members": {
+          "title": "Seleccionar persianas miembro",
+          "description": "Elija las persianas que este grupo debe mover juntas. Elija aquí al menos dos persianas. Cada persiana seleccionada aquí recibirá el canal compartido de este grupo en el siguiente paso. Home Assistant elimina la entrada individual propia de cada persiana seleccionada en el momento en que pulse Continuar, ya que después no puede comprobar qué motores conservaron realmente su antiguo emparejamiento.",
+          "data": {
+            "group_members": "Persianas miembro"
+          }
+        },
+        "teach": {
+          "title": "Enseñar el canal compartido del dispositivo",
+          "description": "Si el motor de {member_name} se pone en modo de programación mediante su propio botón, esto reemplaza su emparejamiento existente. Usar en su lugar el botón de programación de un mando ya emparejado, seguido de un comando de parada al motor, puede conservarlo en su lugar - pero solo en el propio motor. Ponga ahora el motor de {member_name} en modo de programación, asegúrese de que ningún otro motor esté en modo de programación al mismo tiempo, y pulse Continuar.\nEstá a punto de enseñar el motor {current} de {total}.",
+          "submit": "Continuar"
+        }
+      },
+      "error": {
+        "required": "Este campo es obligatorio.",
+        "group_needs_two_members": "Seleccione al menos dos persianas para este grupo.",
+        "group_no_free_channel": "Todos los canales compartidos disponibles (01-0F) ya están en uso por otro grupo de este hub. Elimine o combine un grupo existente antes de crear otro grupo.",
+        "group_hub_id_unavailable": "No se pudo leer la identidad de hardware del stick USB. Vuelva a conectar el stick USB o reinicie Home Assistant.",
+        "group_teach_timeout": "Ningún motor respondió dentro del tiempo límite. Asegúrese de que el motor de {member_name} esté en modo de programación y vuelva a intentarlo."
+      },
+      "abort": {
+        "pairing_interrupted_by_disconnect": "El emparejamiento se interrumpió porque la conexión con el stick USB se reinició o se recargó mientras se esperaba una respuesta. Por favor, inténtelo de nuevo."
+      }
     }
   },
   "options": {

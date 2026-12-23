@@ -38,6 +38,11 @@ from .const import (
     CONF_DEVICE_ENUM,
     CONF_DEVICE_ID,
     CONF_DEVICE_NAME,
+    CONF_GROUP_DEVICE_ID,
+    CONF_GROUP_ENUM,
+    CONF_GROUP_MEMBER_NAMES,
+    CONF_GROUP_MEMBERS,
+    CONF_GROUP_NAME,
     CONF_INITIAL_POSITION,
     CONF_INVERT_DIRECTION,
     CONF_LAST_CALIBRATION,
@@ -63,6 +68,7 @@ from .const import (
     STOP_COMMAND_EXTRA_RESENDS,
     STOP_COMMAND_RESEND_DELAY_SECONDS,
     SUBENTRY_TYPE_BLIND,
+    SUBENTRY_TYPE_GROUP,
     TEST_COMMAND_DELAY,
     resolve_direction_command,
 )
@@ -72,6 +78,7 @@ from .identities import (
     normalize_status_identities,
     normalize_status_identity,
     parse_status_identities_text,
+    reserve_group_enum,
     resolve_blind_identities,
     serialize_status_identities,
 )
@@ -131,7 +138,10 @@ class SchellenbergUsbConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> dict[str, type[ConfigSubentryFlow]]:
         """Return subentries supported by this integration."""
         # Use constant for subentry type so strings/json and code stay in sync
-        return {SUBENTRY_TYPE_BLIND: SchellenbergPairingSubentryFlow}
+        return {
+            SUBENTRY_TYPE_BLIND: SchellenbergPairingSubentryFlow,
+            SUBENTRY_TYPE_GROUP: SchellenbergGroupSubentryFlow,
+        }
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -3016,3 +3026,549 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         return await self._await_subentry_result(
             handler.async_step_calibration_retry(user_input)
         )
+
+
+class SchellenbergGroupSubentryFlow(ConfigSubentryFlow):
+    """Flow for adding a group cover (GimpArm/schellenberg_usb#117).
+
+    A Schellenberg remote has no button actually labeled "group key" -
+    that is this codebase's own name for what happens when a single
+    channel is taught to several motors at once as an extra remote
+    channel: reaching that channel (by repeatedly pressing the remote's
+    channel-select button) and then pressing its up or down button moves
+    every motor taught to it with one RF frame, reusing the remote's own
+    sender device_id but a different enum than any individual channel -
+    see api.py's _find_group_registrations() for the full
+    reverse-engineered rule and cover.py's SchellenbergCover for how an
+    existing blind reacts to it as a secondary identity's frame. That
+    recognition half is unrelated to this flow and stays unchanged.
+
+    This flow is the other half of that feature: a brand-new entity that
+    *sends* a group-key-shaped frame itself, moving several already-paired
+    blinds together with one command. **Redesigned in review** (GimpArm/
+    schellenberg_usb#117): the original version of this flow listened for
+    and recorded a real remote's own group-key identity (api.py's
+    async_discover_status_identities()), on the premise that a member
+    blind's own saved command identity could later be matched against it,
+    and that control_blind() could transmit under that captured identity.
+    Neither holds for a real, stick-paired motor: a blind's own command
+    identity is this stick's own fixed hub_id (api.py's hub_id property),
+    the same value for every blind on this hub, never a real remote's own
+    address - and control_blind()'s wire payload carries only an enum,
+    never a device_id, so this stick can never transmit *as* a captured
+    remote either way (see hub_id's own docstring in api.py for both
+    points together). A captured real-remote identity could therefore
+    never actually be matched against a member's own identity in any
+    meaningful way, nor could the group cover ever actually address real
+    hardware taught only to that captured identity.
+
+    This flow now TEACHES a freshly reserved shared channel directly to
+    each member's own motor instead - the exact same teach_60/finish_40
+    mechanism api.pair_device_and_wait() already uses for an individual
+    blind's first-time pairing, just with one enum (identities.
+    reserve_group_enum(), from the 0x01-0x0F range set aside for group
+    channels) taught to several motors in turn rather than each motor
+    getting its own unique one. Since this stick only ever transmits
+    under its own hub_id (see above), the resulting group cover's own
+    control_blind() calls genuinely move every motor taught that enum -
+    there is no remaining identity mismatch to work around.
+
+    Steps: a name (`user`); then the member shutters (`members` - a plain
+    multi-select of this hub's own live blind subentries, no longer
+    pre-selected or validated against any captured identity, since any
+    already-paired blind can be taught the shared channel regardless of
+    its own existing identity); then one `teach` form per selected
+    member, confirming after each that the person has put that specific
+    motor into program mode. No reconfigure support - see the second
+    "Fixed" paragraph below for why - so creating a new group is the only
+    way into this flow; there is nothing to edit afterward.
+
+    **Fixed, traced from a real installation's two blinds that stopped
+    responding to their own individual commands right after joining a
+    group:** teaching a member's motor this group's shared channel can
+    replace its existing individual binding instead of adding a second,
+    independent one alongside it - confirmed where program mode was
+    entered via the motor's own physical button; reported, but not
+    independently verifiable by software, to instead preserve the
+    existing binding where program mode was entered via an already-paired
+    remote's own button plus a stop command (see the `teach` step's own
+    description for how this is explained to the person, motor by motor).
+    Since this integration has no way to confirm afterward which method
+    was used or what a given motor actually did, the risk is treated as
+    real regardless of method. `async_step_members()` now removes a
+    member's own blind subentry itself for every member about to be
+    taught, the moment that form's own Continue button is pressed - not
+    once each one's own teach later succeeds (see that method's own
+    docstring for the trade-off that ordering accepts) - rather than
+    leaving behind a cover entity whose motor may no longer answer to it.
+
+    **Second fix, found reviewing the first:** a taught member no longer
+    existing as a selectable blind subentry afterward did not just mean
+    it could never again be re-added if dropped - it broke reconfigure
+    entirely. `_member_options()` only ever lists this hub's own live
+    blind subentries, so a reconfigure's own pre-filled default (the
+    group's real, already-taught members) was never a subset of that same
+    form's own valid options; Home Assistant's selector validation
+    rejects resubmitting it unchanged - even just to rename the group or
+    retrain with the same members - before this flow's own code ever
+    runs. There is no partial fix that keeps reconfigure working for a
+    group with any real members short of inventing a way to represent an
+    intentionally-deleted member as if it still existed, so `async_step_
+    reconfigure()`, `async_step_identity_choice()`, `async_step_retrain()`
+    and `async_step_keep_identity()` are removed entirely instead:
+    renaming a group or changing its membership now means deleting and
+    recreating the subentry.
+
+    Still no live-motor test and no calibration of any kind - the
+    resulting entity still has no position of its own to calibrate
+    against in the first place (see SchellenbergGroupCover's own
+    docstring in cover.py) - but, unlike before this redesign, a teach
+    attempt that times out lets the person retry that same motor rather
+    than aborting the whole flow: by the time a later member's teach
+    could fail, the "no unteach" one-way nature of what was already sent
+    to earlier members' motors (see pair_device_and_wait()'s own comment)
+    means an abort would discard this flow's own progress - the pending
+    subentry save - while leaving those earlier motors already,
+    irreversibly, taught the new channel on the hardware side. Retrying
+    in place avoids that mismatch; only a hub reload/unload racing this
+    flow (api.pairing_interrupted_by_disconnect) still aborts outright,
+    the same as an individual blind's own pairing step does, since the
+    entry or its runtime_data may no longer be valid to keep using.
+    """
+
+    VERSION = 1
+
+    def __init__(self) -> None:
+        """Initialize the group being created.
+
+        Mirrors SchellenbergPairingSubentryFlow's own `_pending_*`
+        instance-attribute pattern (see that class's __init__ docstring)
+        for the same reason: this flow's steps are spread across several
+        async_step_* calls instead of one combined form, so state has to
+        be carried on `self` between them rather than threaded through a
+        single method's local variables.
+
+        self._teach_member_names defaults to empty and is only ever populated
+        by async_step_members() for members it is about to remove (see
+        that method's own docstring on why their own subentries are
+        deleted before teaching rather than after) - async_step_teach()
+        reads it to still show the right title on a member whose subentry
+        no longer exists by the time its own form is shown.
+        """
+        super().__init__()
+        self._group_name: str | None = None
+        self._group_device_id: str | None = None
+        self._group_enum: str | None = None
+        self._member_ids: list[str] = []
+        self._members_to_teach: list[str] = []
+        self._teach_member_names: dict[str, str] = {}
+        self._teach_total: int = 0
+
+    def _member_options(self) -> list[selector.SelectOptionDict]:
+        """List every blind subentry of this hub as a selectable member.
+
+        Options are each blind's own subentry_id, not its (device_id,
+        enum) command identity: a group's members are specific, already-
+        configured covers, not raw RF identities picked independently of
+        any configured cover. Originally chosen so the saved member list
+        would survive a member being re-paired onto a different RF
+        channel later, the same way SchellenbergCover's own unique_id
+        already does - moot in practice once a member is actually
+        selected here, since async_step_members() immediately removes
+        that same blind's own subentry (see CONF_GROUP_MEMBERS's own
+        comment in const.py for where that leaves the saved list
+        afterward).
+        """
+        entry = self._get_entry()
+        return [
+            selector.SelectOptionDict(value=subentry_id, label=subentry.title)
+            for subentry_id, subentry in entry.subentries.items()
+            if subentry.subentry_type == SUBENTRY_TYPE_BLIND
+        ]
+
+    def _existing_group_enums(self) -> list[str]:
+        """Return every other group subentry's own saved CONF_GROUP_ENUM.
+
+        Feeds identities.reserve_group_enum() so two different logical
+        groups on the same hub never end up sharing one freshly-reserved
+        enum. No `excluding` parameter is needed: this flow only ever
+        creates a brand-new group now (see the class docstring's second
+        "Fixed" paragraph), which has no subentry_id of its own yet to
+        exclude.
+        """
+        entry = self._get_entry()
+        return [
+            str(subentry.data.get(CONF_GROUP_ENUM, ""))
+            for subentry in entry.subentries.values()
+            if subentry.subentry_type == SUBENTRY_TYPE_GROUP
+        ]
+
+    def _existing_blind_enums(self) -> list[str]:
+        """Return the command enum of every blind subentry on this hub
+        whose own command device_id equals this hub's own api.hub_id.
+
+        Fed into identities.reserve_group_enum() so a freshly reserved
+        group channel is never a value some already-individually-paired
+        blind's own enum reduces to (see that function's own docstring
+        for why this matters even though the two ranges never overlap
+        exactly). The reduction rule only has anything to do with two
+        identities sharing the same sender - a blind whose own command
+        device_id is something other than this hub's own hub_id (paired
+        through a different stick, or, for an older installation, via
+        the superseded capture-based flow against a real remote's own
+        address) can never collide with anything this hub's own group
+        cover transmits, whatever its own enum happens to be, so it is
+        excluded here rather than needlessly shrinking the pool of
+        available group channels.
+
+        That "can never collide" premise is now suspected false, not
+        merely unverified: api.py's control_blind() always transmits
+        under this stick's own fixed hub_id regardless of any blind's own
+        stored device_id (see that method's own code comment), and this
+        project's own real installation controls its legacy-capture
+        blinds - the exact kind excluded here - day-to-day through that
+        same sender-agnostic path. If a motor's receiver never checks
+        sender identity at all, only the enum, then a blind excluded here
+        could still collide with a freshly reserved group channel the
+        same as any other blind would. Left unfixed for now (see
+        CHANGELOG.md's v1.12.0 entry on the 0x00 group-enum fix for the
+        full reasoning) since no real installation's actual failure has
+        ever been traced to this gap specifically - only identities.
+        reserve_group_enum()'s own separate, now-fixed 0x00 bug has been.
+        Still used as-is below; fixing this exclusion, if it does turn
+        out to be wrong, is its own separate, not-yet-undertaken change.
+
+        Falls back to the legacy CONF_DEVICE_ID/CONF_DEVICE_ENUM keys,
+        matching every other reader of a blind subentry's command
+        identity in this file (e.g. _member_options()'s sibling helpers
+        above).
+        """
+        entry = self._get_entry()
+        api = entry.runtime_data
+        if api.hub_id is None:
+            # Nothing can meaningfully "share this hub's sender" when the
+            # hub's own id isn't even known yet - async_step_members()
+            # always checks this before it ever calls here, but returning
+            # an empty list rather than matching every blind missing its
+            # own device_id keeps this method correct on its own too.
+            return []
+        return [
+            str(
+                subentry.data.get(CONF_COMMAND_ENUM)
+                or subentry.data.get(CONF_DEVICE_ENUM, "")
+            )
+            for subentry in entry.subentries.values()
+            if subentry.subentry_type == SUBENTRY_TYPE_BLIND
+            and str(
+                subentry.data.get(CONF_COMMAND_DEVICE_ID)
+                or subentry.data.get(CONF_DEVICE_ID, "")
+            )
+            == api.hub_id
+        ]
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Collect the group's name; its members and channel follow next.
+
+        No reconfigure support (see the class docstring's second "Fixed"
+        paragraph for why) - this is always a brand-new group, so there is
+        no existing name/channel/membership to pre-fill or branch on.
+        """
+        errors: dict[str, str] = {}
+        group_name = ""
+
+        if user_input is not None:
+            group_name = str(user_input.get(CONF_GROUP_NAME, "")).strip()
+            if not group_name:
+                errors[CONF_GROUP_NAME] = "required"
+            else:
+                self._group_name = group_name
+                return await self.async_step_members()
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=probatio.Schema(
+                {
+                    probatio.Required(
+                        CONF_GROUP_NAME, default=group_name
+                    ): selector.TextSelector(),
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_members(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Select the group's member shutters.
+
+        Reached straight from async_step_user() - this flow only ever
+        creates a brand-new group now (see the class docstring's second
+        "Fixed" paragraph), so there is no reconfigure path to share this
+        step with and nothing to pre-fill the multi-select with.
+
+        No longer pre-selected or cross-validated against any captured
+        identity (see the class docstring for why that check could never
+        actually hold) - just a plain multi-select of this hub's own live
+        blind subentries. The only validation left is the member count: at
+        least two are required (`group_needs_two_members`), exactly like
+        before.
+
+        On a valid submit: api.hub_id is checked first
+        (`group_hub_id_unavailable` if it's None - the stick's own
+        device-id query can fail without failing the connection, see that
+        property's own docstring) since it is this group's device_id half,
+        and nothing should be taught before it's known. A fresh enum is
+        then reserved via identities.reserve_group_enum() over every
+        *other* group subentry's own saved enum
+        (self._existing_group_enums()) plus every blind subentry's own
+        command enum (self._existing_blind_enums(), see that function's
+        own docstring for why). Every selected member then needs the
+        shared channel taught to its motor - with no reconfigure, there is
+        no "already a member, already taught" case to exempt anyone from
+        this, so async_step_teach() always runs next.
+
+        **Fixed, traced from a real installation where two already-paired
+        blinds stopped responding to their own individual commands after
+        joining a group:** entering program mode via the motor's own
+        physical button is confirmed to replace its existing individual
+        pairing rather than add this group's shared channel alongside it;
+        doing so instead via an already-paired remote's own button plus a
+        stop command was reported to preserve it, but this integration has
+        no way to confirm afterward which method was actually used on a
+        given motor, or what that motor actually ended up doing either
+        way (see the `teach` step's own description, the class docstring's
+        first "Fixed" paragraph, and `SchellenbergGroupCover`'s own
+        docstring in cover.py for the same point made there). The risk
+        therefore has to be treated as real for every member taught here,
+        not only the ones using the riskier method. A member's own blind
+        subentry is therefore already *possibly* stale the moment it is
+        confirmed here, not only once its own teach later succeeds - the
+        motor's commitment to the group is effectively made right now, by
+        pressing this form's own Continue button, not by whatever happens
+        on the `teach` form after it. Every member about to be taught has
+        its own title captured into self._teach_member_names
+        (async_step_teach() has no other way to name it once this runs -
+        and `_finish()` later persists this same dict as
+        CONF_GROUP_MEMBER_NAMES, so diagnostics.py's own group diagnostics
+        can keep naming it too, long after this flow instance itself is
+        gone) and its own blind subentry removed via
+        hass.config_entries.async_remove_subentry() - the same call Home
+        Assistant's own subentry-delete action uses. That call itself
+        clears the device/entity registry entries for that subentry (the
+        same as it would for a person-initiated deletion) and also
+        triggers the entry's existing update listener (__init__.py's
+        _on_entry_updated), which reloads the hub so this integration's
+        own live entities/in-memory state catch up; nothing bespoke needed
+        here. This step's own description - shown right above this same
+        Continue button - is where the deletion itself is explained to
+        the person; the `teach` step's own description (shown once per
+        member, right before that member's own motor is put into program
+        mode) is where the two program-mode methods and their different
+        risk are explained instead, since that is the step naming a
+        specific motor. One deliberate trade-off worth being explicit
+        about: this runs before any of those members' own teach attempts,
+        so a member whose own later teach attempt is never completed
+        (abandoned mid-retry, or the whole flow aborting on a disconnect)
+        has already lost its individual subentry for a channel its motor
+        may not have actually learned yet - accepted rather than deleting
+        only after a confirmed success, so that the moment this form's
+        Continue is pressed is the one single, predictable point where
+        that happens, matching what this step's own description says.
+
+        **Second fix, found reviewing the first:** this is also why
+        reconfigure had to be removed entirely rather than patched - see
+        the class docstring's second "Fixed" paragraph. A taught member's
+        subentry is gone for good, so it could never again be a valid
+        option in this same multi-select on a later reconfigure of this
+        or any other group.
+        """
+        member_options = self._member_options()
+        errors: dict[str, str] = {}
+        members: list[str] = []
+
+        if user_input is not None:
+            members = list(user_input.get(CONF_GROUP_MEMBERS, []))
+            if len(members) < 2:
+                errors[CONF_GROUP_MEMBERS] = "group_needs_two_members"
+
+            if not errors:
+                self._member_ids = members
+                api = self._get_entry().runtime_data
+                if api.hub_id is None:
+                    # _try_connect() can succeed even though the stick's
+                    # own device-id query failed (it only logs that);
+                    # catch it here, before anything is taught, rather
+                    # than hitting _finish()'s own assertion after members
+                    # are already, irreversibly, bound to a channel on
+                    # real hardware.
+                    errors[CONF_GROUP_MEMBERS] = "group_hub_id_unavailable"
+                else:
+                    reserved_enum = reserve_group_enum(
+                        self._existing_group_enums(),
+                        self._existing_blind_enums(),
+                    )
+                    if reserved_enum is None:
+                        # Every one of the fifteen 0x01-0x0F channels is
+                        # already in use by some other group, or ruled out
+                        # because some individual blind's own enum reduces
+                        # to it (see reserve_group_enum()'s own docstring)
+                        # - expected to be rare, but a hard stop rather
+                        # than silently reusing or colliding with a
+                        # channel.
+                        errors[CONF_GROUP_MEMBERS] = "group_no_free_channel"
+                    else:
+                        self._group_device_id = api.hub_id
+                        self._group_enum = reserved_enum
+                        self._members_to_teach = list(members)
+
+            if not errors:
+                self._teach_total = len(self._members_to_teach)
+                entry = self._get_entry()
+                for pending_id in self._members_to_teach:
+                    pending_subentry = entry.subentries.get(pending_id)
+                    if pending_subentry is not None:
+                        self._teach_member_names[pending_id] = pending_subentry.title
+                        self.hass.config_entries.async_remove_subentry(
+                            entry, pending_id
+                        )
+                return await self.async_step_teach()
+
+        return self.async_show_form(
+            step_id="members",
+            data_schema=probatio.Schema(
+                {
+                    probatio.Required(
+                        CONF_GROUP_MEMBERS, default=members
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=member_options,
+                            multiple=True,
+                            mode=selector.SelectSelectorMode.LIST,
+                        )
+                    ),
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_teach(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Teach the shared channel to one member's motor, then recurse.
+
+        self._members_to_teach holds every subentry_id still waiting to
+        be taught this round, in selection order; this method always
+        handles the FRONT of that list, popping it off only once
+        api.pair_device_and_wait() actually confirms a motor responded,
+        then calling itself again for whatever remains. Once every member
+        has been taught and popped off, the now-empty list makes this
+        method finish the flow instead (async_step_members() never calls
+        here with an already-empty list - every selected member always
+        needs teaching now that there is no reconfigure path to exempt an
+        already-taught one, see that method's own docstring).
+
+        Each form shown names the specific member (by its subentry title)
+        the person needs to put into program mode right now, and how many
+        are left, via description_placeholders - the same "only the
+        intended motor must be listening" responsibility an individual
+        blind's own first-time pairing already places on the person (see
+        pair_device_and_wait()'s own docstring for why this method has no
+        way to confirm *which* motor answered beyond it answering at all).
+
+        A timeout (pair_device_and_wait() returning None) redisplays this
+        same member's form with an error instead of aborting - see the
+        class docstring for why that matters once more than one member is
+        involved. A hub reload/unload racing this flow (api.pairing_
+        interrupted_by_disconnect) still aborts outright, the same as an
+        individual blind's own pairing step does.
+
+        **Fixed, traced from a real installation where two already-paired
+        blinds stopped responding to their own individual commands after
+        being taught a group's shared channel:** a real motor does not
+        keep its own individual (hub_id, enum) binding once this same
+        hub's own identity teaches it a second, different enum in at
+        least some cases - entering program mode via the motor's own
+        button is known to replace it; whether entering it instead via an
+        already-paired remote's button plus a stop command avoids that is
+        not something software here can verify either way (see the
+        `teach` step's own description, which is where this distinction
+        is actually explained to the person, one motor at a time). Since
+        that makes a member's own blind subentry *possibly* stale the
+        moment it is *selected* here, not only once its teach later
+        succeeds, and there is no way to confirm afterward which of the
+        two actually happened on the motor, `async_step_members()`
+        already removed it (see that method's own docstring) before this
+        method ever runs for it, so a live `entry.subentries` lookup can
+        no longer supply its name - `self._teach_member_names` is this
+        method's only remaining source for it. `member_name`'s own
+        fallback to the raw id (nothing else to show) is only ever
+        reached for the pre-existing *external*-deletion race
+        `test_group_flow_members_step_tolerates_a_stale_member_id` covers,
+        never for the ordinary path now.
+        """
+        if not self._members_to_teach:
+            return self._finish()
+
+        entry = self._get_entry()
+        member_id = self._members_to_teach[0]
+        member_name = self._teach_member_names.get(member_id, member_id)
+        current_index = self._teach_total - len(self._members_to_teach) + 1
+        placeholders = {
+            "member_name": member_name,
+            "current": str(current_index),
+            "total": str(self._teach_total),
+        }
+
+        if user_input is None:
+            return self.async_show_form(
+                step_id="teach",
+                data_schema=probatio.Schema({}),
+                description_placeholders=placeholders,
+            )
+
+        api = entry.runtime_data
+        assert self._group_enum is not None
+        pairing_result = await api.pair_device_and_wait(device_enum=self._group_enum)
+        if pairing_result is None:
+            if api.pairing_interrupted_by_disconnect:
+                return self.async_abort(reason="pairing_interrupted_by_disconnect")
+            return self.async_show_form(
+                step_id="teach",
+                data_schema=probatio.Schema({}),
+                errors={"base": "group_teach_timeout"},
+                description_placeholders=placeholders,
+            )
+
+        self._members_to_teach.pop(0)
+        return await self.async_step_teach()
+
+    def _finish(self) -> SubentryFlowResult:
+        """Save the new group subentry with its name/members/channel.
+
+        Reached from async_step_teach() once every selected member has
+        been taught the shared channel - the only ending this flow has
+        now that there is no reconfigure path to update an existing
+        subentry instead (see the class docstring's second "Fixed"
+        paragraph).
+
+        CONF_GROUP_MEMBER_NAMES persists a copy of self._teach_member_names
+        here (see async_step_members()'s own docstring for why that dict
+        exists at all) purely so diagnostics.py's own group diagnostics can
+        still show each member's name once this flow instance - the only
+        place that dict ever otherwise lived - is gone; CONF_GROUP_MEMBERS
+        alone stops resolving to anything live the instant each member's
+        own subentry is removed, see that field's own comment in const.py.
+        """
+        assert self._group_name is not None
+        assert self._group_device_id is not None
+        assert self._group_enum is not None
+        data = {
+            CONF_GROUP_NAME: self._group_name,
+            CONF_GROUP_MEMBERS: self._member_ids,
+            CONF_GROUP_MEMBER_NAMES: dict(self._teach_member_names),
+            CONF_GROUP_DEVICE_ID: self._group_device_id,
+            CONF_GROUP_ENUM: self._group_enum,
+        }
+        return self.async_create_entry(title=self._group_name, data=data)

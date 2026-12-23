@@ -245,6 +245,43 @@
         "command_test_successful": "Le test de commande du moteur a réussi.",
         "device_not_found": "L'appareil sélectionné est introuvable. Veuillez redémarrer cette étape."
       }
+    },
+    "group": {
+      "entry_type": "Groupe",
+      "initiate_flow": {
+        "user": "Ajouter un groupe d'appareils"
+      },
+      "step": {
+        "user": {
+          "title": "Ajouter un groupe d'appareils",
+          "description": "Crée un volet qui envoie une seule commande RF pour déplacer en même temps plusieurs volets déjà appairés dans Home Assistant. Les étapes suivantes permettent de choisir les volets membres, puis d'enseigner un nouveau canal partagé directement au moteur de chacun.",
+          "data": {
+            "group_name": "Nom du groupe"
+          }
+        },
+        "members": {
+          "title": "Sélectionner les volets membres",
+          "description": "Choisissez les volets que ce groupe doit déplacer ensemble. Choisissez ici au moins deux volets. Chaque volet sélectionné ici recevra le canal partagé de ce groupe à l'étape suivante. Home Assistant supprime l'entrée individuelle propre à chaque volet sélectionné dès que vous cliquez sur Continuer, car il ne peut pas vérifier ensuite quels moteurs ont effectivement conservé leur appairage précédent.",
+          "data": {
+            "group_members": "Volets membres"
+          }
+        },
+        "teach": {
+          "title": "Enseigner le canal partagé de l'appareil",
+          "description": "Si le moteur de {member_name} est mis en mode programmation via son propre bouton, cela remplace son appairage existant. Utiliser à la place le bouton de programmation d'une télécommande déjà appairée, suivi d'une commande d'arrêt au moteur, peut au contraire le préserver - mais seulement au niveau du moteur lui-même. Mettez maintenant le moteur de {member_name} en mode programmation, assurez-vous qu'aucun autre moteur n'est en mode programmation en même temps, puis cliquez sur Continuer.\nVous allez procéder à l'apprentissage du moteur {current} sur {total}.",
+          "submit": "Continuer"
+        }
+      },
+      "error": {
+        "required": "Ce champ est obligatoire.",
+        "group_needs_two_members": "Sélectionnez au moins deux volets pour ce groupe.",
+        "group_no_free_channel": "Tous les canaux partagés disponibles (01-0F) sont déjà utilisés par un autre groupe de ce hub. Supprimez ou fusionnez un groupe existant avant de créer un autre groupe.",
+        "group_hub_id_unavailable": "Impossible de lire l'identité matérielle de la clé USB. Reconnectez la clé USB ou redémarrez Home Assistant.",
+        "group_teach_timeout": "Aucun moteur n'a répondu dans le délai imparti. Assurez-vous que le moteur de {member_name} est en mode programmation, puis réessayez."
+      },
+      "abort": {
+        "pairing_interrupted_by_disconnect": "L'appairage a été interrompu car la connexion à la clé USB a été réinitialisée ou rechargée en attendant une réponse. Veuillez réessayer."
+      }
     }
   },
   "options": {

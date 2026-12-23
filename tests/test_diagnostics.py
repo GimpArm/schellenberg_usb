@@ -21,6 +21,11 @@ from custom_components.schellenberg_usb.api import SchellenbergUsbApi
 from custom_components.schellenberg_usb.const import (
     CONF_COMMAND_DEVICE_ID,
     CONF_COMMAND_ENUM,
+    CONF_GROUP_DEVICE_ID,
+    CONF_GROUP_ENUM,
+    CONF_GROUP_MEMBER_NAMES,
+    CONF_GROUP_MEMBERS,
+    CONF_GROUP_NAME,
     CONF_SERIAL_PORT,
     CONF_STATUS_DEVICE_ID,
     CONF_STATUS_ENUM,
@@ -29,6 +34,7 @@ from custom_components.schellenberg_usb.const import (
     DOMAIN,
     STATUS_IDENTITY_SOURCE_UNKNOWN,
     SUBENTRY_TYPE_BLIND,
+    SUBENTRY_TYPE_GROUP,
     SUBENTRY_TYPE_HUB,
 )
 from custom_components.schellenberg_usb.diagnostics import (
@@ -66,6 +72,34 @@ def _add_blind_subentry(
         subentry_type=SUBENTRY_TYPE_BLIND,
         title=title,
         unique_id=unique_id,
+    )
+    hass.config_entries.async_add_subentry(entry, subentry)
+    return subentry
+
+
+def _add_group_subentry(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    *,
+    title: str = "Küche",
+    members: list[str] | None = None,
+    member_names: dict[str, str] | None = None,
+    group_device_id: str = "7953A7",
+    group_enum: str = "03",
+) -> ConfigSubentry:
+    subentry = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_GROUP_NAME: title,
+                CONF_GROUP_MEMBERS: members or [],
+                CONF_GROUP_MEMBER_NAMES: member_names or {},
+                CONF_GROUP_DEVICE_ID: group_device_id,
+                CONF_GROUP_ENUM: group_enum,
+            }
+        ),
+        subentry_type=SUBENTRY_TYPE_GROUP,
+        title=title,
+        unique_id=None,
     )
     hass.config_entries.async_add_subentry(entry, subentry)
     return subentry
@@ -114,6 +148,63 @@ async def test_config_entry_diagnostics_lists_every_blind_subentry(
 
     names = {blind["name"] for blind in result["blinds"]}
     assert names == {"Living Room", "Kitchen"}
+
+
+async def test_config_entry_diagnostics_lists_every_group_subentry(
+    hass: HomeAssistant, connected_api: SchellenbergUsbApi
+) -> None:
+    """Regression: group subentries used to be left out of config-entry
+    diagnostics entirely (found in review, GimpArm/schellenberg_usb#117
+    follow-up) - only "blinds" was ever populated, so a group cover's own
+    configured identity/members never reached a downloaded diagnostics file.
+    """
+    entry = _build_hub_entry(hass, connected_api)
+    _add_group_subentry(
+        hass,
+        entry,
+        title="Küche",
+        members=["blind-a", "blind-b"],
+        member_names={"blind-a": "Küchenrolladen 2", "blind-b": "Küchenrolladen 3"},
+        group_device_id="7953A7",
+        group_enum="03",
+    )
+
+    result = await async_get_config_entry_diagnostics(hass, entry)
+
+    (group,) = result["groups"]
+    assert group["name"] == "Küche"
+    assert group["group_device_id"] == "7953A7"
+    assert group["group_enum"] == "03"
+    assert group["members"] == [
+        {"subentry_id": "blind-a", "name": "Küchenrolladen 2"},
+        {"subentry_id": "blind-b", "name": "Küchenrolladen 3"},
+    ]
+
+
+async def test_device_diagnostics_returns_the_matching_group(
+    hass: HomeAssistant, connected_api: SchellenbergUsbApi
+) -> None:
+    """Regression: downloading diagnostics from a group cover's own device
+    page used to fall through every branch and return the generic "No
+    subentry found" error, since async_get_device_diagnostics() never
+    checked for SUBENTRY_TYPE_GROUP at all (found in review,
+    GimpArm/schellenberg_usb#117 follow-up).
+    """
+    entry = _build_hub_entry(hass, connected_api)
+    group = _add_group_subentry(hass, entry, title="Küche")
+    device_registry = dr.async_get(hass)
+    device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        config_subentry_id=group.subentry_id,
+        identifiers={(DOMAIN, f"group_{group.subentry_id}")},
+        name="Küche",
+    )
+
+    result = await async_get_device_diagnostics(hass, entry, device)
+
+    assert result["name"] == "Küche"
+    assert result["group_device_id"] == "7953A7"
+    assert "error" not in result
 
 
 async def test_blind_diagnostics_includes_identities_and_settings(

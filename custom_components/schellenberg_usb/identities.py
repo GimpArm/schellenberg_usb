@@ -129,6 +129,111 @@ def parse_status_identities_text(value: object) -> tuple[StatusIdentity, ...]:
     return tuple(identities)
 
 
+def enum_reduces_to_group_enum(member_enum: object, group_enum: object) -> bool:
+    """Return whether member_enum's high nibble cleared equals group_enum.
+
+    Used by api.py's _find_group_registrations() to recognize an incoming
+    group-key RF frame from a real, physical remote: a Schellenberg
+    remote's own group-key button reuses a channel's own enum with its
+    high nibble cleared (0x23 -> 0x03, 0x33 -> 0x03), and this is that one
+    reverse-engineered rule, kept in exactly one place. group_enum is the
+    value as it appears on the wire (already reduced, e.g. "03"), not a
+    channel's own, possibly higher, enum. Returns False for anything that
+    isn't valid two-character hex, rather than raising, since the caller
+    deals with untrusted, partially-validated frame data.
+
+    Not used by SchellenbergGroupSubentryFlow (config_flow.py) any more:
+    an earlier version of that flow captured a real remote's own group
+    identity and validated candidate members against it with this same
+    rule, which could never actually hold for a stick-paired motor (see
+    reserve_group_enum()'s own docstring for why). That flow now teaches
+    a freshly reserved enum directly to each member instead, so there is
+    no separate "reduces to" relationship left to validate - the
+    recognition side above, for an external remote's own physical group
+    key, is unrelated and unchanged.
+    """
+    try:
+        return int(str(member_enum), 16) & 0x0F == int(str(group_enum), 16)
+    except ValueError:
+        return False
+
+
+def reserve_group_enum(
+    existing_group_enums: Iterable[object],
+    existing_blind_enums: Iterable[object] = (),
+) -> str | None:
+    """Reserve an unused enum for a freshly taught group channel.
+
+    Returns the lowest two-character uppercase hex value in 0x01-0x0F
+    that isn't already in existing_group_enums (case-insensitively) and
+    that no individual blind enum in existing_blind_enums reduces to
+    (enum_reduces_to_group_enum()'s own rule, i.e. high nibble cleared),
+    or None if every candidate is ruled out.
+
+    0x00 itself is deliberately never a candidate, even though it would
+    otherwise be the lowest value in the range: the reverse-engineered
+    protocol reference this integration is built on, cited in README.md's
+    own "Advanced protocol notes" section, documents the device
+    enumerator as valid from 0x01 to 0xFF, never 0x00 - README's own text
+    does not restate that range itself, only links to where it is
+    documented. An earlier version of this function treated
+    0x00-0x0F as the full candidate range and so could - and on at least
+    one real installation did - reserve and teach 0x00 as a group's
+    shared channel: a value outside the documented valid range, and the
+    suspected reason that group's cover never worked regardless of which
+    pairing method was used to teach it. Fifteen channels (0x01-0x0F)
+    remain available, not sixteen.
+
+    This range is disjoint, by construction, from api.py's
+    initialize_next_device_enum(), which only ever hands out 0x10 and
+    above (PAIRING_DEVICE_ENUM_START, const.py) for individual motors -
+    so a value this function returns is never itself equal to an
+    individual blind's own command enum. That is NOT the same claim as
+    "can never collide on the wire": enum_reduces_to_group_enum()
+    describes a real, reverse-engineered Schellenberg group-key rule in
+    which a motor individually taught (sender, 0xYN) also responds to
+    (sender, 0x0N) - the low nibble alone. Whether that reduction is a
+    property of the remote's own teach-in sequence (in which case a
+    channel WE teach via pair_device_and_wait()/teach_motor(), which only
+    ever sends the one exact (device_id, enum) pair asked for, is not
+    affected) or a property every motor's receiver applies to any sender
+    sharing its hub_id (in which case it would be) has not been settled
+    against real hardware. existing_blind_enums exists so this function
+    is conservative either way: passing it rules out any 0x01-0x0F value
+    that some already-individually-paired blind's own enum reduces to,
+    so a freshly reserved group channel can never coincide with one,
+    whichever interpretation turns out to be correct.
+
+    Why this exists at all: SchellenbergGroupSubentryFlow's teach flow
+    (config_flow.py) needs ONE enum shared by every member before it
+    starts teaching the first one, not a fresh enum per member the way
+    api.pair_device_and_wait() ordinarily reserves one per individual
+    blind - callers pass this reserved value into that method's own
+    device_enum override instead. existing_group_enums should be every
+    CONF_GROUP_ENUM already saved on this hub's own group subentries, so
+    two different logical groups never end up sharing one enum.
+    existing_blind_enums should be every CONF_COMMAND_ENUM (falling back
+    to CONF_DEVICE_ENUM) already saved on this hub's own blind
+    subentries.
+    """
+    used: set[int] = set()
+    for value in existing_group_enums:
+        try:
+            used.add(int(str(value), 16))
+        except ValueError:
+            continue
+    blocked_by_reduction: set[int] = set()
+    for value in existing_blind_enums:
+        try:
+            blocked_by_reduction.add(int(str(value), 16) & 0x0F)
+        except ValueError:
+            continue
+    for candidate in range(1, 0x10):
+        if candidate not in used and candidate not in blocked_by_reduction:
+            return f"{candidate:02X}"
+    return None
+
+
 def serialize_status_identities(
     identities: Iterable[StatusIdentity],
 ) -> list[dict[str, str]]:

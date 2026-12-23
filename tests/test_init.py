@@ -19,7 +19,10 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.dispatcher import (
+    async_dispatcher_connect,
+    async_dispatcher_send,
+)
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 import custom_components.schellenberg_usb.api as api_module
@@ -37,11 +40,17 @@ from custom_components.schellenberg_usb.const import (
     CONF_BLIND_ID,
     CONF_CLOSE_TIME,
     CONF_COMMAND,
+    CONF_COMMAND_DEVICE_ID,
     CONF_CONFIG_ENTRY_ID,
     CONF_DEVICE_ENUM,
     CONF_DEVICE_ID,
     CONF_ENUM,
+    CONF_GROUP_DEVICE_ID,
+    CONF_GROUP_ENUM,
+    CONF_GROUP_MEMBERS,
+    CONF_GROUP_NAME,
     CONF_INITIAL_POSITION,
+    CONF_INVERT_DIRECTION,
     CONF_LAST_CALIBRATION,
     CONF_LAST_CONFIRMED_POSITION,
     CONF_OPEN_TIME,
@@ -49,9 +58,16 @@ from custom_components.schellenberg_usb.const import (
     DOMAIN,
     PLATFORMS,
     SERVICE_TEST_COMMAND,
+    SIGNAL_GROUP_IDENTITY_UPDATED,
+    SIGNAL_INVERT_DIRECTION_UPDATED,
     SIGNAL_STICK_STATUS_UPDATED,
     SUBENTRY_TYPE_BLIND,
+    SUBENTRY_TYPE_GROUP,
     SUBENTRY_TYPE_HUB,
+)
+from custom_components.schellenberg_usb.cover import (
+    SchellenbergCover,
+    SchellenbergGroupCover,
 )
 from custom_components.schellenberg_usb.device_registry_compat import (
     async_device_on_subentry_compat,
@@ -382,6 +398,319 @@ async def test_manual_position_sync_subentry_update_does_not_trigger_reload(
     await hass.async_block_till_done()
 
     mock_reload.assert_awaited_once_with(entry.entry_id)
+
+
+async def test_rename_group_subentry_does_not_trigger_reload_and_updates_device_name(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Renaming a group cover must not force a full hub reload either.
+
+    Title-only, deliberately not touching `.data[CONF_GROUP_NAME]` at
+    all - this is exactly what Home Assistant's own generic
+    subentry-rename action does, and exactly the case
+    `_push_subentry_rename()` used to get wrong: it
+    used to read a group's new name as
+    `subentry.data.get(CONF_GROUP_NAME, subentry.title)`, which silently
+    kept returning the stale pre-rename name forever once
+    `CONF_GROUP_NAME` was already present (fixed before release - see
+    that method's own docstring). `CONF_GROUP_NAME` in `.data` is
+    deliberately left at its original, now-stale value here, to prove
+    the device name update no longer depends on it at all.
+    """
+    monkeypatch.setattr(SchellenbergUsbApi, "connect", AsyncMock())
+    monkeypatch.setattr(
+        hass.config_entries, "async_forward_entry_setups", AsyncMock(return_value=True)
+    )
+    mock_reload = AsyncMock()
+    monkeypatch.setattr(hass.config_entries, "async_reload", mock_reload)
+
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SERIAL_PORT: "/dev/fake"})
+    entry.add_to_hass(hass)
+    group = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_GROUP_NAME: "Küche",
+                CONF_GROUP_MEMBERS: [],
+                CONF_GROUP_DEVICE_ID: "7953A7",
+                CONF_GROUP_ENUM: "03",
+            }
+        ),
+        subentry_type=SUBENTRY_TYPE_GROUP,
+        title="Küche",
+        unique_id=None,
+    )
+    hass.config_entries.async_add_subentry(entry, group)
+    subentry_id = group.subentry_id
+
+    assert await async_setup_entry(hass, entry)
+    await hass.async_block_till_done()
+    mock_reload.reset_mock()
+
+    device_registry = dr.async_get(hass)
+    device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        config_subentry_id=subentry_id,
+        identifiers={(DOMAIN, f"group_{subentry_id}")},
+        name="Küche",
+    )
+
+    hass.config_entries.async_update_subentry(
+        entry, entry.subentries[subentry_id], title="Wohnzimmer"
+    )
+    await hass.async_block_till_done()
+
+    mock_reload.assert_not_called()
+    # .data[CONF_GROUP_NAME] is still "Küche" - untouched by the
+    # title-only update above - proving the device name below came from
+    # subentry.title, not from this now-stale data field.
+    assert entry.subentries[subentry_id].data[CONF_GROUP_NAME] == "Küche"
+    updated_device = device_registry.async_get(device.id)
+    assert updated_device is not None
+    assert updated_device.name == "Wohnzimmer"
+
+
+async def test_invert_direction_change_propagates_live_without_reload(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changing a blind's CONF_INVERT_DIRECTION must not force a full hub
+    reload - it is applied live via SIGNAL_INVERT_DIRECTION_UPDATED
+    instead.
+
+    Proves the real live SchellenbergCover entity's own
+    `self._invert_direction` actually updates, not just that the signal was
+    dispatched with the right arguments.
+    """
+    monkeypatch.setattr(SchellenbergUsbApi, "connect", AsyncMock())
+    monkeypatch.setattr(
+        hass.config_entries, "async_forward_entry_setups", AsyncMock(return_value=True)
+    )
+    mock_reload = AsyncMock()
+    monkeypatch.setattr(hass.config_entries, "async_reload", mock_reload)
+
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SERIAL_PORT: "/dev/fake"})
+    entry.add_to_hass(hass)
+    blind = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_DEVICE_ID: "ABCDEF",
+                CONF_DEVICE_ENUM: "10",
+                CONF_INVERT_DIRECTION: False,
+            }
+        ),
+        subentry_type=SUBENTRY_TYPE_BLIND,
+        title="Living Room Blind",
+        unique_id="ABCDEF",
+    )
+    hass.config_entries.async_add_subentry(entry, blind)
+    subentry_id = blind.subentry_id
+
+    assert await async_setup_entry(hass, entry)
+    await hass.async_block_till_done()
+    mock_reload.reset_mock()
+
+    # Stands in for the real live cover entity async_forward_entry_setups
+    # would otherwise have built, wired up the same way cover.py's own
+    # async_added_to_hass() does.
+    api = MagicMock()
+    cover = SchellenbergCover(
+        api=api,
+        device_id="ABCDEF",
+        device_enum="10",
+        device_name="Living Room Blind",
+        config_entry_id=entry.entry_id,
+        config_subentry_id=subentry_id,
+        invert_direction=False,
+    )
+    cover.hass = hass
+    cover.entity_id = "cover.living_room_blind"
+    cover.async_write_ha_state = MagicMock()  # type: ignore[method-assign, misc]
+    cover.async_get_last_state = AsyncMock(  # type: ignore[method-assign]
+        return_value=None
+    )
+    if isinstance(api.pop_fresh_calibration_position.return_value, MagicMock):
+        api.pop_fresh_calibration_position.return_value = None
+    await cover.async_added_to_hass()
+    assert cover._invert_direction is False
+
+    invert_update = dict(entry.subentries[subentry_id].data)
+    invert_update[CONF_INVERT_DIRECTION] = True
+    hass.config_entries.async_update_subentry(
+        entry, entry.subentries[subentry_id], data=invert_update
+    )
+    await hass.async_block_till_done()
+
+    mock_reload.assert_not_called()
+    assert cover._invert_direction is True
+
+
+async def test_group_identity_change_propagates_live_without_reload(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Most important test for this feature: changing a group's shared
+    CONF_GROUP_DEVICE_ID/CONF_GROUP_ENUM identity - whenever the group
+    subentry's own saved data is updated, which persists through the
+    exact same `hass.config_entries.async_update_subentry()` call
+    exercised directly here - must not force a full hub reload, and
+    the real live SchellenbergGroupCover entity's own
+    `self._group_device_id`/`self._group_enum` must update live, without
+    any reload/restart.
+    """
+    monkeypatch.setattr(SchellenbergUsbApi, "connect", AsyncMock())
+    monkeypatch.setattr(
+        hass.config_entries, "async_forward_entry_setups", AsyncMock(return_value=True)
+    )
+    mock_reload = AsyncMock()
+    monkeypatch.setattr(hass.config_entries, "async_reload", mock_reload)
+
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SERIAL_PORT: "/dev/fake"})
+    entry.add_to_hass(hass)
+    group = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_GROUP_NAME: "Küche",
+                CONF_GROUP_MEMBERS: ["blind_a", "blind_b"],
+                CONF_GROUP_DEVICE_ID: "7953A7",
+                CONF_GROUP_ENUM: "03",
+            }
+        ),
+        subentry_type=SUBENTRY_TYPE_GROUP,
+        title="Küche",
+        unique_id=None,
+    )
+    hass.config_entries.async_add_subentry(entry, group)
+    subentry_id = group.subentry_id
+
+    assert await async_setup_entry(hass, entry)
+    await hass.async_block_till_done()
+    mock_reload.reset_mock()
+
+    api = MagicMock()
+    group_cover = SchellenbergGroupCover(
+        api=api,
+        subentry_id=subentry_id,
+        group_name="Küche",
+        group_device_id="7953A7",
+        group_enum="03",
+    )
+    group_cover.hass = hass
+    group_cover.entity_id = "cover.kuche"
+    group_cover.async_write_ha_state = MagicMock()  # type: ignore[method-assign, misc]
+    await group_cover.async_added_to_hass()
+    assert group_cover._group_device_id == "7953A7"
+    assert group_cover._group_enum == "03"
+
+    identity_update = dict(entry.subentries[subentry_id].data)
+    identity_update[CONF_GROUP_DEVICE_ID] = "AAAAAA"
+    identity_update[CONF_GROUP_ENUM] = "01"
+    hass.config_entries.async_update_subentry(
+        entry, entry.subentries[subentry_id], data=identity_update
+    )
+    await hass.async_block_till_done()
+
+    mock_reload.assert_not_called()
+    assert group_cover._group_device_id == "AAAAAA"
+    assert group_cover._group_enum == "01"
+
+
+async def test_command_device_id_change_still_triggers_reload(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression guard: a blind's own CONF_COMMAND_DEVICE_ID (a genuine
+    RF-identity correction entangled with api.py's shared cross-entity
+    registry) must still force a full hub reload, unaffected by this
+    change - it is deliberately not in reload_ignored_subentry_data_keys
+    and has no live-update path of its own.
+    """
+    monkeypatch.setattr(SchellenbergUsbApi, "connect", AsyncMock())
+    monkeypatch.setattr(
+        hass.config_entries, "async_forward_entry_setups", AsyncMock(return_value=True)
+    )
+    mock_reload = AsyncMock()
+    monkeypatch.setattr(hass.config_entries, "async_reload", mock_reload)
+
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SERIAL_PORT: "/dev/fake"})
+    entry.add_to_hass(hass)
+    blind = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_DEVICE_ID: "ABCDEF",
+                CONF_DEVICE_ENUM: "10",
+                CONF_COMMAND_DEVICE_ID: "ABCDEF",
+            }
+        ),
+        subentry_type=SUBENTRY_TYPE_BLIND,
+        title="Living Room Blind",
+        unique_id="ABCDEF",
+    )
+    hass.config_entries.async_add_subentry(entry, blind)
+    subentry_id = blind.subentry_id
+
+    assert await async_setup_entry(hass, entry)
+    await hass.async_block_till_done()
+    mock_reload.reset_mock()
+
+    command_identity_update = dict(entry.subentries[subentry_id].data)
+    command_identity_update[CONF_COMMAND_DEVICE_ID] = "FEDCBA"
+    hass.config_entries.async_update_subentry(
+        entry, entry.subentries[subentry_id], data=command_identity_update
+    )
+    await hass.async_block_till_done()
+
+    mock_reload.assert_awaited_once_with(entry.entry_id)
+
+
+async def test_first_update_with_no_prior_live_fields_entry_does_not_raise(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subentry added and updated together, before any `_on_entry_updated`
+    call has ever seen it in `known_live_fields`, must not raise
+    (KeyError/AttributeError) and must not spuriously fire a live-update
+    signal - both added-subentry entries go through the "add" reload case,
+    never through the live-field diff, which deliberately skips any
+    subentry_id missing from the previous snapshot.
+    """
+    monkeypatch.setattr(SchellenbergUsbApi, "connect", AsyncMock())
+    monkeypatch.setattr(
+        hass.config_entries, "async_forward_entry_setups", AsyncMock(return_value=True)
+    )
+    mock_reload = AsyncMock()
+    monkeypatch.setattr(hass.config_entries, "async_reload", mock_reload)
+
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SERIAL_PORT: "/dev/fake"})
+    entry.add_to_hass(hass)
+
+    assert await async_setup_entry(hass, entry)
+    await hass.async_block_till_done()
+    mock_reload.reset_mock()
+
+    group_signal_handler = MagicMock()
+    invert_signal_handler = MagicMock()
+    async_dispatcher_connect(hass, SIGNAL_GROUP_IDENTITY_UPDATED, group_signal_handler)
+    async_dispatcher_connect(
+        hass, SIGNAL_INVERT_DIRECTION_UPDATED, invert_signal_handler
+    )
+
+    blind = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_DEVICE_ID: "ABCDEF",
+                CONF_DEVICE_ENUM: "10",
+                CONF_INVERT_DIRECTION: True,
+            }
+        ),
+        subentry_type=SUBENTRY_TYPE_BLIND,
+        title="Living Room Blind",
+        unique_id="ABCDEF",
+    )
+    # async_add_subentry() itself already fires the update listener once,
+    # for a subentry_id that has never been in known_live_fields before -
+    # exactly the first-update case this test targets.
+    hass.config_entries.async_add_subentry(entry, blind)
+    await hass.async_block_till_done()
+
+    mock_reload.assert_awaited_once_with(entry.entry_id)
+    group_signal_handler.assert_not_called()
+    invert_signal_handler.assert_not_called()
 
 
 def test_backfill_blind_ids_assigns_missing_ids_to_blind_subentries(
