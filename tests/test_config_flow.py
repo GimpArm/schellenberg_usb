@@ -4113,6 +4113,58 @@ def test_strings_json_matches_the_english_translation_file_exactly() -> None:
     assert strings_doc == en_doc
 
 
+def test_group_subentry_translations_cover_every_abort_and_error_it_can_raise() -> None:
+    """An independent review found `config_subentries.group.abort` had
+    only `reconfigure_successful` in every language, even though async_
+    step_teach() (config_flow.py) can also abort with `pairing_
+    interrupted_by_disconnect` on a hub reload/unload racing the flow -
+    which would have rendered as a raw, untranslated reason key rather
+    than real text. Fixed by copying the (hub-connection-generic, not
+    blind-specific) text from `config_subentries.blind.abort`'s own
+    identically-named key into `group`'s own abort block, in every
+    language. `reconfigure_successful` was later dropped from both the
+    production strings and this test's own required set entirely, along
+    with the rest of group reconfigure support (see config_flow.py's
+    SchellenbergGroupSubentryFlow class docstring, second "Fixed"
+    paragraph, for why). This test pins the remaining `pairing_
+    interrupted_by_disconnect` fix and `group_hub_id_unavailable` (the
+    error `async_step_members()` can show when `api.hub_id` is
+    unexpectedly None) so a future edit that drops a key from one
+    language, or adds a new abort/error reason without translating it
+    everywhere, fails loudly here instead of only showing up as a raw
+    key in someone's own language's UI.
+    """
+    integration_dir = (
+        Path(__file__).parent.parent / "custom_components" / "schellenberg_usb"
+    )
+    required_abort_keys = {
+        "pairing_interrupted_by_disconnect",
+    }
+    required_error_keys = {
+        "required",
+        "group_needs_two_members",
+        "group_no_free_channel",
+        "group_hub_id_unavailable",
+        "group_teach_timeout",
+    }
+    for filename in (
+        "strings.json",
+        "translations/de.json",
+        "translations/en.json",
+        "translations/es.json",
+        "translations/fr.json",
+    ):
+        with (integration_dir / filename).open(encoding="utf-8") as handle:
+            doc = json.load(handle)
+        group = doc["config_subentries"]["group"]
+        assert set(group["abort"].keys()) == required_abort_keys, filename
+        assert set(group["error"].keys()) == required_error_keys, filename
+        for key in required_abort_keys:
+            assert group["abort"][key].strip(), (filename, key)
+        for key in required_error_keys:
+            assert group["error"][key].strip(), (filename, key)
+
+
 def test_calibration_method_choice_menu_options_capitalization() -> None:
     """ "test_motor" keeps this step's own deliberate lowercase-initial
     convention, unconventional but intentional (a plural noun is

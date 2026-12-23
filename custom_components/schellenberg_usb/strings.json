@@ -245,6 +245,43 @@
         "command_test_successful": "The motor command test was successful.",
         "device_not_found": "The selected device could not be found. Please restart this step."
       }
+    },
+    "group": {
+      "entry_type": "Group",
+      "initiate_flow": {
+        "user": "Add device group"
+      },
+      "step": {
+        "user": {
+          "title": "Add device group",
+          "description": "Create one cover that sends a single RF command to move several already-paired blinds in Home Assistant at once. The next steps pick the member shutters, then teach a new shared channel directly to each one's motor.",
+          "data": {
+            "group_name": "Group name"
+          }
+        },
+        "members": {
+          "title": "Select member shutters",
+          "description": "Choose the shutters this group should move together. Choose at least two shutters here. Each shutter selected here will be taught this group's shared channel in the next step. Home Assistant removes each selected shutter's own individual entry the moment you press Continue, since it has no way to confirm afterward which motors actually kept their old pairing.",
+          "data": {
+            "group_members": "Member shutters"
+          }
+        },
+        "teach": {
+          "title": "Teach the shared device channel",
+          "description": "If the motor of {member_name} is put into program mode using its own button, this replaces its existing pairing. Using the program button of an already-paired remote control instead, followed by a stop command to the motor, can instead preserve it - but only at the motor itself. Put {member_name}'s motor into program mode now, make sure no other motor is in program mode at the same time, then press Continue.\nYou're about to teach motor {current} of {total}.",
+          "submit": "Continue"
+        }
+      },
+      "error": {
+        "required": "This field is required.",
+        "group_needs_two_members": "Select at least two shutters for this group.",
+        "group_no_free_channel": "Every available shared channel (01-0F) is already used by another group on this hub. Remove or merge an existing group before creating another group.",
+        "group_hub_id_unavailable": "Could not read the USB stick's own hardware identity. Reconnect the USB stick, or restart Home Assistant.",
+        "group_teach_timeout": "No motor responded within the timeout. Make sure {member_name}'s motor is in program mode, then try again."
+      },
+      "abort": {
+        "pairing_interrupted_by_disconnect": "Pairing was interrupted because the connection to the USB stick was reset or reloaded while waiting for a response. Please try again."
+      }
     }
   },
   "options": {

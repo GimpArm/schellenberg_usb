@@ -47,6 +47,7 @@ from custom_components.schellenberg_usb.const import (
     PAIRING_DEVICE_ENUM_START,
     SIGNAL_DEVICE_EVENT,
     SIGNAL_DEVICE_EVENT_CAPTURE,
+    SIGNAL_GROUP_DEVICE_EVENT,
     SIGNAL_MOTOR_POSITION,
     STATUS_FRAME_CAPTURE_STALE_TIMEOUT_SECONDS,
     STOP_COMMAND_RESEND_DELAY_SECONDS,
@@ -3930,6 +3931,98 @@ async def test_handle_message_ss_frame_unmatched_device_skips_the_per_entity_sig
     assert frame["matched"] is False
     assert frame["identity_role"] == "unmatched"
     assert id_and_enum == []
+
+
+# ---------------------------------------------------------------------------
+# Group-key frames (GimpArm/schellenberg_usb#117): a Schellenberg remote's
+# group key moves every motor taught to it with one RF frame, reusing the
+# remote's own sender device_id but a different enum than any individual
+# channel - confirmed on two independent real remotes, the channel enum's
+# high nibble cleared (0x23 -> 0x03 in the issue report, 0x33 -> 0x03 on a
+# real debug-log capture of this project's own 7953A7 "Küchenrolladen 2"),
+# matching Hypfer's own notes (0x11..0x51 -> 0x01). See
+# _find_group_registrations()'s own docstring in api.py.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("device_id", "channel_enum", "group_enum"),
+    [
+        # GimpArm/schellenberg_usb#117's own reporter: a 5-motor remote
+        # whose single-channel enum is 23, group-key enum 03.
+        ("AABBCC", "23", "03"),
+        # This project's own real debug-log capture: Küchenrolladen 2,
+        # single-channel enum 33, group-key enum 03, device_id 7953A7.
+        ("7953A7", "33", "03"),
+    ],
+)
+def test_handle_message_ss_frame_group_key_matches_registered_channel(
+    connected_api: SchellenbergUsbApi,
+    device_id: str,
+    channel_enum: str,
+    group_enum: str,
+) -> None:
+    """A frame whose enum is a registered channel's own enum with its high
+    nibble cleared is recognized as that channel's group-key press:
+    matched=True, identity_role="group" - not the plain "unmatched" an
+    unrecognized enum would otherwise get (see the test just above).
+    """
+    connected_api.register_entity(device_id, channel_enum, "Küchenrolladen 2")
+
+    connected_api._handle_message("ss" + group_enum + device_id + CMD_DOWN + "C80100A5")
+
+    frame = connected_api.get_last_received_for_identities([(device_id, group_enum)])
+    assert frame is not None
+    assert frame["matched"] is True
+    assert frame["identity_role"] == "group"
+    assert frame["interpreted_command"] == "close"
+    # A group frame is never this channel's own primary tracking frame -
+    # see _apply_decoded_event()'s own "secondary identity activity"
+    # handling, which this reuses unchanged.
+    assert frame["position_tracking"] is False
+
+
+async def test_handle_message_ss_frame_group_key_also_reaches_exact_match_squatter(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """A real enum-23 channel and an ordinary cover coincidentally paired
+    at exactly "03" (23's own reduced enum) are genuinely ambiguous on the
+    wire for a real group-key frame at enum "03" - see
+    _find_group_registrations()'s own docstring. Before this was fixed,
+    the exact (device_id, enum) match for the "03" cover silently absorbed
+    the frame as an ordinary frame of its own (identity_role="primary"),
+    and the real enum-23 member never received anything at all - no error,
+    no log anomaly, just a missing event. Both must now receive it: the
+    "03" cover is still treated as itself (its own primary identity_role
+    is unaffected), and the "23" cover must still get the group event on
+    SIGNAL_GROUP_DEVICE_EVENT.
+    """
+    connected_api.register_entity("AAAAAA", "23", "Real Group Member")
+    connected_api.register_entity("AAAAAA", "03", "Ordinary Squatter")
+
+    received: list[str] = []
+
+    @callback
+    def _on_group(command: str) -> None:
+        received.append(command)
+
+    async_dispatcher_connect(
+        connected_api.hass, f"{SIGNAL_GROUP_DEVICE_EVENT}_AAAAAA_23", _on_group
+    )
+
+    connected_api._handle_message("ss" + "03" + "AAAAAA" + CMD_DOWN + "C80100A5")
+
+    # The real group member must still receive the group-key event.
+    assert received == [CMD_DOWN]
+
+    # The exact-match cover is treated as itself, unaffected by the
+    # coincidental ambiguity - recorded under the frame's own raw identity
+    # (AAAAAA, 03), with its usual "primary" role, exactly as if the "23"
+    # cover never existed.
+    exact_frame = connected_api.get_last_received_for_identities([("AAAAAA", "03")])
+    assert exact_frame is not None
+    assert exact_frame["identity_role"] == "primary"
+    assert exact_frame["matched"] is True
 
 
 # ---------------------------------------------------------------------------

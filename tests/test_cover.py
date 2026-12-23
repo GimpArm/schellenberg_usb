@@ -54,6 +54,10 @@ from custom_components.schellenberg_usb.const import (
     CONF_CLOSE_TIME,
     CONF_DEVICE_ENUM,
     CONF_DEVICE_ID,
+    CONF_GROUP_DEVICE_ID,
+    CONF_GROUP_ENUM,
+    CONF_GROUP_MEMBERS,
+    CONF_GROUP_NAME,
     CONF_INITIAL_POSITION,
     CONF_LAST_CONFIRMED_POSITION,
     CONF_MOVE_RESEND_DELAY,
@@ -79,13 +83,18 @@ from custom_components.schellenberg_usb.const import (
     STOP_COMMAND_LATENCY_SECONDS,
     STOP_COMMAND_RESEND_DELAY_SECONDS,
     SUBENTRY_TYPE_BLIND,
+    SUBENTRY_TYPE_GROUP,
 )
 from custom_components.schellenberg_usb.cover import (
     SchellenbergCover,
+    SchellenbergGroupCover,
     async_setup_entry,
 )
 from custom_components.schellenberg_usb.device_registry_compat import (
     async_get_device_by_identifier_compat,
+)
+from custom_components.schellenberg_usb.runtime_translation_text import (
+    runtime_translation_text,
 )
 
 
@@ -5923,6 +5932,196 @@ async def test_real_incoming_frame_reaches_a_real_cover_through_the_dispatcher(
     cover._start_position_tracking.assert_called_once_with()
 
 
+async def test_real_group_key_frame_colliding_primary_secondary_labels_as_primary(
+    hass: HomeAssistant,
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """A single cover whose own primary AND secondary identity both reduce
+    to the same group enum must still be labeled as a primary match
+    (found in review, GimpArm/schellenberg_usb#117 follow-up): "Küchenrolladen
+    2" is paired with primary identity 7953A7/33 and secondary identity
+    7953A7/53 - both of which reduce to group enum 03 (0x33 & 0x0F ==
+    0x53 & 0x0F == 0x03). A single incoming group-key frame for enum 03
+    therefore matches this one cover's identity twice over
+    (_find_group_registrations() correctly returns both), which would
+    previously fire *both* of cover.py's dispatcher subscriptions on the
+    very same cover instance for the very same frame - _handle_event()
+    (primary) and _handle_secondary_activity() (secondary) - with the
+    second call's diagnostics labeling silently overwriting the first's,
+    even though the actual tracked move (deduplicated by
+    _has_live_tracking_in_direction()) was correctly driven by the
+    primary match throughout.
+
+    api.py's dispatch loop now skips the secondary identity's own group
+    signal for any entity whose primary identity is also a group match on
+    the same frame, so only _handle_event() ever fires here -
+    _position_source_kind/_position_update_source below must show the
+    primary labeling, never "secondary identity activity".
+    """
+    connected_api.register_entity(
+        "7953A7",
+        "33",
+        "Küchenrolladen 2",
+        command_device_id="7953A7",
+        command_enum="33",
+        secondary_status_identities=[("7953A7", "53")],
+    )
+    cover = _build_cover(
+        hass,
+        connected_api,
+        device_id="7953A7",
+        device_enum="33",
+        device_name="Küchenrolladen 2",
+        secondary_status_identities=[("7953A7", "53")],
+    )
+    cover.async_get_last_state = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 50
+    await cover.async_added_to_hass()
+
+    connected_api._handle_message("ss" + "03" + "7953A7" + CMD_DOWN + "C80100A5")
+    await hass.async_block_till_done()
+
+    assert cover._attr_is_closing is True
+    assert cover._position_source_kind == "primary status"
+    assert cover._position_update_source == (
+        f"primary status 7953A7/33 command {CMD_DOWN}"
+    )
+    cover._start_position_tracking.assert_called_once_with()
+
+
+async def test_real_group_key_frame_exact_primary_match_with_reducing_secondary(
+    hass: HomeAssistant,
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """A narrower variant of the collision above (found in a further
+    review round): here the incoming frame's own enum is an *exact*
+    match for the cover's primary identity itself, while that same
+    cover's secondary identity separately reduces to that same enum -
+    "Küchenrolladen 2" is paired with primary identity 7953A7/03
+    (matched exactly, so `registration` is this entry and it is excluded
+    from `group_registrations` via `exclude_identity`) and secondary
+    identity 7953A7/53 (53 & 0x0F == 03, so it still lands inside
+    `group_registrations`, unlike the primary entry).
+
+    `primary_matched_commands` used to be built only from
+    `group_registrations`, which here holds only the secondary entry -
+    the primary entry is invisible to it, having been excluded as the
+    exact match - so the secondary entry's own dedup check would always
+    miss, firing `_handle_secondary_activity()` right after
+    `_handle_event()` already ran for the exact primary match and
+    silently relabeling the diagnostics fields back to "secondary
+    identity activity", exactly the clobber this dedup exists to
+    prevent. `registration`'s own identity must be folded into
+    `primary_matched_commands` too whenever it is itself primary, so
+    this case is caught the same way the fully-reduced collision above
+    already is.
+    """
+    connected_api.register_entity(
+        "7953A7",
+        "03",
+        "Küchenrolladen 2",
+        command_device_id="7953A7",
+        command_enum="03",
+        secondary_status_identities=[("7953A7", "53")],
+    )
+    cover = _build_cover(
+        hass,
+        connected_api,
+        device_id="7953A7",
+        device_enum="03",
+        device_name="Küchenrolladen 2",
+        secondary_status_identities=[("7953A7", "53")],
+    )
+    cover.async_get_last_state = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 50
+    await cover.async_added_to_hass()
+
+    connected_api._handle_message("ss" + "03" + "7953A7" + CMD_DOWN + "C80100A5")
+    await hass.async_block_till_done()
+
+    assert cover._attr_is_closing is True
+    assert cover._position_source_kind == "primary status"
+    assert cover._position_update_source == (
+        f"primary status 7953A7/03 command {CMD_DOWN}"
+    )
+    cover._start_position_tracking.assert_called_once_with()
+
+
+async def test_real_group_key_frame_two_covers_sharing_a_title_both_update(
+    hass: HomeAssistant,
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """The primary/secondary collision dedup above (found in review,
+    GimpArm/schellenberg_usb#117 follow-up) used to key its "already
+    handled as a primary match" check by each registration's own
+    entity_name (a cover's display title) - free text a person can set to
+    anything, including the same title on two entirely unrelated covers
+    (most plausibly right after a rename, which no longer reloads the hub
+    and so can leave an in-memory registration's own cached entity_name
+    stale and coincidentally matching another cover's current title until
+    a restart). Two genuinely different covers sharing a title must both
+    still receive their own group match; api.py's dedup is keyed by
+    (command_device_id, command_enum) instead precisely so this can't
+    happen.
+
+    Two covers both titled "Küchenrolladen 2": the first's own primary
+    identity is 7953A7/33 (reduces to group enum 03), the second is an
+    unrelated device (command identity AAAAAA/11, which does not reduce
+    to 03) that separately has 7953A7/53 registered as a *secondary*
+    status identity (53 & 0x0F == 03 too). A single group-key frame for
+    enum 03 must reach both: the first via _handle_event() (primary), the
+    second via _handle_secondary_activity() (secondary) - not have the
+    second silently dropped merely for sharing the first's title.
+    """
+    connected_api.register_entity(
+        "7953A7",
+        "33",
+        "Küchenrolladen 2",
+        command_device_id="7953A7",
+        command_enum="33",
+    )
+    connected_api.register_entity(
+        "AAAAAA",
+        "11",
+        "Küchenrolladen 2",
+        command_device_id="AAAAAA",
+        command_enum="11",
+        secondary_status_identities=[("7953A7", "53")],
+    )
+    primary_cover = _build_cover(
+        hass,
+        connected_api,
+        device_id="7953A7",
+        device_enum="33",
+        device_name="Küchenrolladen 2",
+    )
+    primary_cover.entity_id = "cover.kuechenrolladen_2_a"
+    secondary_cover = _build_cover(
+        hass,
+        connected_api,
+        device_id="AAAAAA",
+        device_enum="11",
+        device_name="Küchenrolladen 2",
+        secondary_status_identities=[("7953A7", "53")],
+    )
+    secondary_cover.entity_id = "cover.kuechenrolladen_2_b"
+    for cover in (primary_cover, secondary_cover):
+        cover.async_get_last_state = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+        cover._attr_current_cover_position = 50
+        await cover.async_added_to_hass()
+
+    connected_api._handle_message("ss" + "03" + "7953A7" + CMD_DOWN + "C80100A5")
+    await hass.async_block_till_done()
+
+    assert primary_cover._attr_is_closing is True
+    assert primary_cover._position_source_kind == "primary status"
+    assert secondary_cover._attr_is_closing is True
+    assert secondary_cover._position_source_kind == "secondary identity activity"
+
+
 # ---------------------------------------------------------------------------
 # async_setup_entry(): turns each saved blind subentry into a device-registry
 # device plus one SchellenbergCover, keyed on the subentry's own unique_id -
@@ -6519,3 +6718,157 @@ async def test_will_remove_from_hass_cancels_this_devices_in_flight_move(
 
     api.cancel_pending_move.assert_called_once_with("ABCDEF", "10")
     assert call_order == ["cancel_pending_move", "_async_shutdown_position_tracking"]
+
+
+# ---------------------------------------------------------------------------
+# SchellenbergGroupCover (GimpArm/schellenberg_usb#117): a group cover sends
+# exactly one frame per action to its shared identity, through api.control_
+# blind() directly - never control_blind_with_retry()/control_blind_stop()'s
+# own retry/resend machinery, and never touching any member cover's own
+# tracked position (that still only ever changes through that member's own
+# SchellenbergCover instance, via the group-key-frame recognition api.py/
+# this file's own test_real_group_key_frame_on_primary_identity_drives_
+# full_tracking above already covers independently).
+# ---------------------------------------------------------------------------
+
+
+def _build_group_cover(api: Any) -> SchellenbergGroupCover:
+    cover = SchellenbergGroupCover(
+        api=api,
+        subentry_id="group123",
+        group_name="Küche",
+        group_device_id="7953a7",
+        group_enum="03",
+    )
+    cover.async_write_ha_state = MagicMock()  # type: ignore[method-assign, misc]
+    return cover
+
+
+async def test_group_cover_open_sends_one_up_frame_via_control_blind(
+    hass: HomeAssistant,
+) -> None:
+    api = MagicMock()
+    api.control_blind = AsyncMock(return_value=True)
+    cover = _build_group_cover(api)
+    assert cover._attr_is_closed is None
+
+    await cover.async_open_cover()
+
+    api.control_blind.assert_awaited_once_with(
+        "03", CMD_UP, device_id="7953A7", source="cover"
+    )
+    assert cover._attr_is_closed is False
+    cover.async_write_ha_state.assert_called_once_with()
+
+
+async def test_group_cover_failed_write_never_claims_a_state_change(
+    hass: HomeAssistant,
+) -> None:
+    """A write that never reached the wire (control_blind() returning
+    False - stick disconnected, pairing active, ...) must not optimistically
+    report "closed" for a close that never actually happened.
+    """
+    api = MagicMock()
+    api.control_blind = AsyncMock(return_value=False)
+    cover = _build_group_cover(api)
+
+    await cover.async_close_cover()
+
+    assert cover._attr_is_closed is None
+
+
+async def test_group_cover_never_touches_a_member_blinds_own_tracked_position(
+    hass: HomeAssistant, connected_api: SchellenbergUsbApi
+) -> None:
+    """The real, accurate position of each member shutter stays owned by
+    that shutter's own SchellenbergCover entity - a group cover's own
+    write only ever reaches members indirectly, through the group-key
+    frame it provokes on the real RF channel (not simulated here; see
+    test_real_group_key_frame_colliding_primary_secondary_labels_as_primary
+    above for that path) - never by this entity reaching into a member's
+    own state directly.
+    """
+    connected_api.register_entity(
+        "7953A7",
+        "33",
+        "Küchenrolladen 2",
+        command_device_id="7953A7",
+        command_enum="33",
+    )
+    member = _build_cover(
+        hass,
+        connected_api,
+        device_id="7953A7",
+        device_enum="33",
+        device_name="Küchenrolladen 2",
+    )
+    member._attr_current_cover_position = 42
+    group_cover = _build_group_cover(connected_api)
+
+    await group_cover.async_close_cover()
+
+    # The group cover's own write is a bare control_blind() call with no
+    # knowledge of - or effect on - any member entity object.
+    assert member._attr_current_cover_position == 42
+
+
+async def test_async_setup_entry_creates_group_cover_from_group_subentry(
+    hass: HomeAssistant,
+) -> None:
+    """async_setup_entry() must also turn a saved SUBENTRY_TYPE_GROUP
+    subentry into one SchellenbergGroupCover, alongside every blind
+    subentry it already turns into a SchellenbergCover (see the section
+    above this one in the file).
+    """
+    api = MagicMock()
+    entry = _build_hub_entry(hass, api)
+    _add_blind_subentry(hass, entry)
+    group_subentry = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_GROUP_NAME: "Küche",
+                CONF_GROUP_MEMBERS: ["irrelevant-for-this-test"],
+                CONF_GROUP_DEVICE_ID: "7953A7",
+                CONF_GROUP_ENUM: "03",
+            }
+        ),
+        subentry_type=SUBENTRY_TYPE_GROUP,
+        title="Küche",
+        unique_id="group_subentry_1",
+    )
+    hass.config_entries.async_add_subentry(entry, group_subentry)
+
+    added_entities: list[Any] = []
+
+    def _capture(entities: Any, **_kwargs: Any) -> None:
+        added_entities.extend(entities)
+
+    async_add_entities = MagicMock(side_effect=_capture)
+    await async_setup_entry(hass, entry, async_add_entities)
+
+    group_covers = [e for e in added_entities if isinstance(e, SchellenbergGroupCover)]
+    assert len(group_covers) == 1
+    assert group_covers[0]._group_device_id == "7953A7"
+    assert group_covers[0]._group_enum == "03"
+    assert (
+        group_covers[0]._attr_unique_id
+        == f"{DOMAIN}_group_{group_subentry.subentry_id}"
+    )
+
+    # The device-registry entry's "model" must go through
+    # runtime_translation_text.py's "device_model_group" key, not a
+    # hard-coded English literal - found and fixed in review (the same
+    # translated-at-runtime mechanism a blind's own device model already
+    # uses via "device_model_motor").
+    device_registry = dr.async_get(hass)
+    device = async_get_device_by_identifier_compat(
+        device_registry,
+        (DOMAIN, f"group_{group_subentry.subentry_id}"),
+        entry.entry_id,
+    )
+    assert device is not None
+    # Assert against the live runtime-translated value, not a duplicated
+    # literal - a hard-coded string here could still pass even if cover.py
+    # stopped going through runtime_translation_text() entirely (found in
+    # review).
+    assert device.model == runtime_translation_text(hass, "device_model_group")

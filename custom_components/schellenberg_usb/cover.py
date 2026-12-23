@@ -28,12 +28,17 @@ from .api import SchellenbergUsbApi, StopOutcome
 from .blind_id import normalize_blind_id
 from .const import (
     AUTO_STOP_CONFIRMATION_BACKSTOP_SECONDS,
+    CMD_DOWN,
+    CMD_STOP,
+    CMD_UP,
     CONF_BLIND_ID,
     CONF_CLOSE_TIME,
     CONF_COMMAND_DEVICE_ID,
     CONF_COMMAND_ENUM,
     CONF_DEVICE_ENUM,
     CONF_DEVICE_ID,
+    CONF_GROUP_DEVICE_ID,
+    CONF_GROUP_ENUM,
     CONF_INITIAL_POSITION,
     CONF_INVERT_DIRECTION,
     CONF_LAST_CONFIRMED_POSITION,
@@ -59,6 +64,9 @@ from .const import (
     POSITION_UPDATE_LOOP_TIMEOUT_SECONDS,
     SIGNAL_CALIBRATION_COMPLETED,
     SIGNAL_DEVICE_EVENT,
+    SIGNAL_GROUP_DEVICE_EVENT,
+    SIGNAL_GROUP_IDENTITY_UPDATED,
+    SIGNAL_INVERT_DIRECTION_UPDATED,
     SIGNAL_MANUAL_POSITION_SYNC,
     SIGNAL_MOTOR_POSITION,
     SIGNAL_STICK_STATUS_UPDATED,
@@ -67,6 +75,7 @@ from .const import (
     STOP_COMMAND_LATENCY_SECONDS,
     STOP_COMMAND_RESEND_DELAY_SECONDS,
     SUBENTRY_TYPE_BLIND,
+    SUBENTRY_TYPE_GROUP,
     SchellenbergConfigEntry,
     resolve_direction_command,
 )
@@ -96,6 +105,14 @@ async def async_setup_entry(
     device/enum fields for pre-migration blinds), creates or reassigns
     the device registry device, backfills stable blind IDs, then
     forwards setup to the cover/sensor/switch platforms.
+
+    Also creates one SchellenbergGroupCover for every saved
+    SUBENTRY_TYPE_GROUP subentry it finds, independently of how many (if
+    any) SUBENTRY_TYPE_BLIND subentries exist - this group-subentry setup
+    is never skipped just because the hub happens to have zero blind
+    subentries left (e.g. every member blind was deleted while its own
+    group subentry, independently removable in Home Assistant, survives
+    behind as orphaned data).
     """
     try:
         _LOGGER.info("Cover platform async_setup_entry called for: %s", entry.entry_id)
@@ -121,214 +138,275 @@ async def async_setup_entry(
 
         if not subentries:
             _LOGGER.info("No saved blind subentries found for hub")
-            return
+        else:
+            _LOGGER.info("Loading %d saved Schellenberg blinds", len(subentries))
 
-        _LOGGER.info("Loading %d saved Schellenberg blinds", len(subentries))
+            for subentry in subentries:
+                legacy_device_id = subentry.data.get(CONF_DEVICE_ID)
+                legacy_device_enum = subentry.data.get(CONF_DEVICE_ENUM)
+                command_device_id = (
+                    subentry.data.get(CONF_COMMAND_DEVICE_ID) or legacy_device_id
+                )
+                command_enum = (
+                    subentry.data.get(CONF_COMMAND_ENUM) or legacy_device_enum
+                )
+                status_identity_source = subentry.data.get(CONF_STATUS_IDENTITY_SOURCE)
+                if status_identity_source == STATUS_IDENTITY_SOURCE_UNKNOWN:
+                    # UNKNOWN status-identity source means no confirmed primary
+                    # identity yet; null the stale CONF_STATUS_DEVICE_ID/ENUM fields
+                    # too rather than re-registering an identity that is no longer
+                    # trusted.
+                    status_device_id = None
+                    status_enum = None
+                else:
+                    status_device_id = (
+                        subentry.data.get(CONF_STATUS_DEVICE_ID)
+                        or legacy_device_id
+                        or command_device_id
+                    )
+                    status_enum = (
+                        subentry.data.get(CONF_STATUS_ENUM)
+                        or legacy_device_enum
+                        or command_enum
+                    )
+                secondary_status_identities = normalize_status_identities(
+                    subentry.data.get(CONF_SECONDARY_STATUS_IDENTITIES)
+                )
+                subentry_unique_id = getattr(subentry, "unique_id", None)
+                stable_device_id = (
+                    subentry_unique_id
+                    if isinstance(subentry_unique_id, str) and subentry_unique_id
+                    else legacy_device_id or command_device_id
+                )
+                device_name = subentry.title
 
-        for subentry in subentries:
-            legacy_device_id = subentry.data.get(CONF_DEVICE_ID)
-            legacy_device_enum = subentry.data.get(CONF_DEVICE_ENUM)
-            command_device_id = (
-                subentry.data.get(CONF_COMMAND_DEVICE_ID) or legacy_device_id
-            )
-            command_enum = subentry.data.get(CONF_COMMAND_ENUM) or legacy_device_enum
-            status_identity_source = subentry.data.get(CONF_STATUS_IDENTITY_SOURCE)
-            if status_identity_source == STATUS_IDENTITY_SOURCE_UNKNOWN:
-                # UNKNOWN status-identity source means no confirmed primary
-                # identity yet; null the stale CONF_STATUS_DEVICE_ID/ENUM fields
-                # too rather than re-registering an identity that is no longer
-                # trusted.
-                status_device_id = None
-                status_enum = None
-            else:
-                status_device_id = (
-                    subentry.data.get(CONF_STATUS_DEVICE_ID)
-                    or legacy_device_id
-                    or command_device_id
-                )
-                status_enum = (
-                    subentry.data.get(CONF_STATUS_ENUM)
-                    or legacy_device_enum
-                    or command_enum
-                )
-            secondary_status_identities = normalize_status_identities(
-                subentry.data.get(CONF_SECONDARY_STATUS_IDENTITIES)
-            )
-            subentry_unique_id = getattr(subentry, "unique_id", None)
-            stable_device_id = (
-                subentry_unique_id
-                if isinstance(subentry_unique_id, str) and subentry_unique_id
-                else legacy_device_id or command_device_id
-            )
-            device_name = subentry.title
+                if not all(
+                    (
+                        stable_device_id,
+                        command_device_id,
+                        command_enum,
+                    )
+                ):
+                    _LOGGER.debug(
+                        "Skipping subentry %s (type=%s) with incomplete"
+                        " command identity",
+                        subentry.subentry_id,
+                        getattr(subentry, "subentry_type", "unknown"),
+                    )
+                    continue
 
-            if not all(
-                (
-                    stable_device_id,
-                    command_device_id,
-                    command_enum,
+                stable_device_id = str(stable_device_id)
+                command_device_id = str(command_device_id).strip().upper()
+                command_enum = str(command_enum).strip().upper().zfill(2)
+                if status_device_id is not None and status_enum is not None:
+                    status_device_id = str(status_device_id).strip().upper()
+                    status_enum = str(status_enum).strip().upper().zfill(2)
+                else:
+                    status_device_id = None
+                    status_enum = None
+                blind_id = normalize_blind_id(subentry.data.get(CONF_BLIND_ID)) or str(
+                    subentry.subentry_id or stable_device_id
                 )
-            ):
+
+                entity_unique_id = f"{DOMAIN}_blind_{blind_id}"
+                existing_entity_id = entity_registry.async_get_entity_id(
+                    "cover", DOMAIN, entity_unique_id
+                )
+                # Captured before the legacy-unique_id fallback below can mark
+                # existing_entity_id True - False only means "this stable unique ID
+                # was never registered before", not "this is a brand-new pairing".
+                is_newly_registered_entity = existing_entity_id is None
+                if existing_entity_id is None:
+                    for legacy_unique_id in dict.fromkeys(
+                        (
+                            f"schellenberg_{stable_device_id}",
+                            f"schellenberg_{command_device_id}",
+                        )
+                    ):
+                        legacy_entity_id = entity_registry.async_get_entity_id(
+                            "cover", DOMAIN, legacy_unique_id
+                        )
+                        if legacy_entity_id is None:
+                            continue
+                        entity_registry.async_update_entity(
+                            legacy_entity_id,
+                            new_unique_id=entity_unique_id,
+                            config_subentry_id=subentry.subentry_id,
+                        )
+                        existing_entity_id = legacy_entity_id
+                        _LOGGER.info(
+                            "Migrated cover entity %s from %s to stable blind ID %s",
+                            legacy_entity_id,
+                            legacy_unique_id,
+                            blind_id,
+                        )
+                        break
+
+                if existing_entity_id:
+                    entry_entity = entity_registry.entities[existing_entity_id]
+                    if entry_entity.config_subentry_id != subentry.subentry_id:
+                        _LOGGER.info(
+                            "Updating existing cover entity %s to subentry %s",
+                            existing_entity_id,
+                            subentry.subentry_id,
+                        )
+                        entity_registry.async_update_entity(
+                            existing_entity_id,
+                            config_subentry_id=subentry.subentry_id,
+                        )
+                    _LOGGER.debug(
+                        "Re-instantiating cover entity object for existing "
+                        "registry entry %s",
+                        existing_entity_id,
+                    )
+
+                # Device identifiers are scoped per config entry since HA 2026.9;
+                # see device_registry_compat.py for the lookup that works on older
+                # releases too.
+                device = async_get_device_by_identifier_compat(
+                    device_registry, (DOMAIN, stable_device_id), entry.entry_id
+                )
+
+                primary_status_text = (
+                    f"{status_device_id}/{status_enum}"
+                    if status_device_id
+                    else _runtime_translation_text(hass, "unknown_label")
+                )
+                current_model = _runtime_translation_text(
+                    hass,
+                    "device_model_motor",
+                    command_device_id=command_device_id,
+                    command_enum=command_enum,
+                    primary_status_text=primary_status_text,
+                    secondary_count=len(secondary_status_identities),
+                )
+                if device is None:
+                    device = device_registry.async_get_or_create(
+                        config_entry_id=entry.entry_id,
+                        config_subentry_id=subentry.subentry_id,
+                        identifiers={(DOMAIN, stable_device_id)},
+                        name=device_name,
+                        manufacturer="Schellenberg",
+                        model=current_model,
+                    )
+                else:
+                    if not async_device_on_subentry_compat(
+                        device, entry.entry_id, subentry.subentry_id
+                    ):
+                        async_reassign_device_subentry_compat(
+                            device_registry,
+                            device,
+                            entry.entry_id,
+                            subentry.subentry_id,
+                        )
+                    # device_name/current_model are recomputed from the subentry's
+                    # current data on every setup/reload, but the device registry entry
+                    # itself is only written here - without this sync, editing a
+                    # blind's name or status identity never reached the device page.
+                    # Guarded by the equality check so an ordinary reload with no real
+                    # change never writes to the registry.
+                    if device.name != device_name or device.model != current_model:
+                        device_registry.async_update_device(
+                            device.id,
+                            name=device_name,
+                            model=current_model,
+                        )
+                stable_device_registry_id = device.id
                 _LOGGER.debug(
-                    "Skipping subentry %s (type=%s) with incomplete command identity",
-                    subentry.subentry_id,
-                    getattr(subentry, "subentry_type", "unknown"),
+                    "Created/updated device %s for paired device %s",
+                    stable_device_registry_id,
+                    stable_device_id,
+                )
+
+                api.register_entity(
+                    status_device_id,
+                    status_enum,
+                    device_name,
+                    command_device_id=command_device_id,
+                    command_enum=command_enum,
+                    secondary_status_identities=secondary_status_identities,
+                )
+
+                _LOGGER.debug("Creating cover entity for device %s", stable_device_id)
+                async_add_entities(
+                    [
+                        SchellenbergCover(
+                            api=api,
+                            device_id=stable_device_id,
+                            device_enum=command_enum,
+                            device_name=device_name,
+                            blind_id=blind_id,
+                            device_data=subentry.data,
+                            config_entry_id=entry.entry_id,
+                            command_device_id=command_device_id,
+                            status_device_id=status_device_id,
+                            status_enum=status_enum,
+                            status_identity_source=str(
+                                status_identity_source or "legacy"
+                            ),
+                            secondary_status_identities=secondary_status_identities,
+                            invert_direction=bool(
+                                subentry.data.get(CONF_INVERT_DIRECTION, False)
+                            ),
+                            is_newly_registered_entity=is_newly_registered_entity,
+                            config_subentry_id=subentry.subentry_id,
+                        )
+                    ],
+                    config_subentry_id=subentry.subentry_id,
+                )
+
+        group_subentries = [
+            subentry
+            for subentry in entry.subentries.values()
+            if subentry.subentry_type == SUBENTRY_TYPE_GROUP
+        ]
+        for group_subentry in group_subentries:
+            # subentry.title, not CONF_GROUP_NAME - see __init__.py's
+            # _push_subentry_rename() for why the latter can go stale
+            # after a title-only rename through Home Assistant's own
+            # generic subentry-rename action.
+            group_name = group_subentry.title
+            group_device_id = str(
+                group_subentry.data.get(CONF_GROUP_DEVICE_ID, "")
+            ).upper()
+            group_enum = str(group_subentry.data.get(CONF_GROUP_ENUM, "")).upper()
+            if not group_device_id or not group_enum:
+                _LOGGER.debug(
+                    "Skipping group subentry %s with incomplete shared identity",
+                    group_subentry.subentry_id,
                 )
                 continue
 
-            stable_device_id = str(stable_device_id)
-            command_device_id = str(command_device_id).strip().upper()
-            command_enum = str(command_enum).strip().upper().zfill(2)
-            if status_device_id is not None and status_enum is not None:
-                status_device_id = str(status_device_id).strip().upper()
-                status_enum = str(status_enum).strip().upper().zfill(2)
-            else:
-                status_device_id = None
-                status_enum = None
-            blind_id = normalize_blind_id(subentry.data.get(CONF_BLIND_ID)) or str(
-                subentry.subentry_id or stable_device_id
+            # Each group cover gets its own small device registry entry,
+            # keyed by its own subentry_id (unlike a blind's device, keyed
+            # by its stable device_id - a group cover has no RF device of
+            # its own to be keyed by, only the shared channel taught to
+            # its members' own motors). "model" goes through
+            # runtime_translation_text.py's "device_model_group" key, the
+            # same translated-at-runtime mechanism cover.py's own blind
+            # devices already use via "device_model_motor" just above -
+            # this used to be a hard-coded English literal, found and
+            # fixed in review.
+            device_registry.async_get_or_create(
+                config_entry_id=entry.entry_id,
+                config_subentry_id=group_subentry.subentry_id,
+                identifiers={(DOMAIN, f"group_{group_subentry.subentry_id}")},
+                name=group_name,
+                manufacturer="Schellenberg",
+                model=_runtime_translation_text(hass, "device_model_group"),
             )
 
-            entity_unique_id = f"{DOMAIN}_blind_{blind_id}"
-            existing_entity_id = entity_registry.async_get_entity_id(
-                "cover", DOMAIN, entity_unique_id
-            )
-            # Captured before the legacy-unique_id fallback below can mark
-            # existing_entity_id True - False only means "this stable unique ID
-            # was never registered before", not "this is a brand-new pairing".
-            is_newly_registered_entity = existing_entity_id is None
-            if existing_entity_id is None:
-                for legacy_unique_id in dict.fromkeys(
-                    (
-                        f"schellenberg_{stable_device_id}",
-                        f"schellenberg_{command_device_id}",
-                    )
-                ):
-                    legacy_entity_id = entity_registry.async_get_entity_id(
-                        "cover", DOMAIN, legacy_unique_id
-                    )
-                    if legacy_entity_id is None:
-                        continue
-                    entity_registry.async_update_entity(
-                        legacy_entity_id,
-                        new_unique_id=entity_unique_id,
-                        config_subentry_id=subentry.subentry_id,
-                    )
-                    existing_entity_id = legacy_entity_id
-                    _LOGGER.info(
-                        "Migrated cover entity %s from %s to stable blind ID %s",
-                        legacy_entity_id,
-                        legacy_unique_id,
-                        blind_id,
-                    )
-                    break
-
-            if existing_entity_id:
-                entry_entity = entity_registry.entities[existing_entity_id]
-                if entry_entity.config_subentry_id != subentry.subentry_id:
-                    _LOGGER.info(
-                        "Updating existing cover entity %s to subentry %s",
-                        existing_entity_id,
-                        subentry.subentry_id,
-                    )
-                    entity_registry.async_update_entity(
-                        existing_entity_id,
-                        config_subentry_id=subentry.subentry_id,
-                    )
-                _LOGGER.debug(
-                    "Re-instantiating cover entity object for existing "
-                    "registry entry %s",
-                    existing_entity_id,
-                )
-
-            # Device identifiers are scoped per config entry since HA 2026.9;
-            # see device_registry_compat.py for the lookup that works on older
-            # releases too.
-            device = async_get_device_by_identifier_compat(
-                device_registry, (DOMAIN, stable_device_id), entry.entry_id
-            )
-
-            primary_status_text = (
-                f"{status_device_id}/{status_enum}"
-                if status_device_id
-                else _runtime_translation_text(hass, "unknown_label")
-            )
-            current_model = _runtime_translation_text(
-                hass,
-                "device_model_motor",
-                command_device_id=command_device_id,
-                command_enum=command_enum,
-                primary_status_text=primary_status_text,
-                secondary_count=len(secondary_status_identities),
-            )
-            if device is None:
-                device = device_registry.async_get_or_create(
-                    config_entry_id=entry.entry_id,
-                    config_subentry_id=subentry.subentry_id,
-                    identifiers={(DOMAIN, stable_device_id)},
-                    name=device_name,
-                    manufacturer="Schellenberg",
-                    model=current_model,
-                )
-            else:
-                if not async_device_on_subentry_compat(
-                    device, entry.entry_id, subentry.subentry_id
-                ):
-                    async_reassign_device_subentry_compat(
-                        device_registry, device, entry.entry_id, subentry.subentry_id
-                    )
-                # device_name/current_model are recomputed from the subentry's
-                # current data on every setup/reload, but the device registry entry
-                # itself is only written here - without this sync, editing a
-                # blind's name or status identity never reached the device page.
-                # Guarded by the equality check so an ordinary reload with no real
-                # change never writes to the registry.
-                if device.name != device_name or device.model != current_model:
-                    device_registry.async_update_device(
-                        device.id,
-                        name=device_name,
-                        model=current_model,
-                    )
-            stable_device_registry_id = device.id
-            _LOGGER.debug(
-                "Created/updated device %s for paired device %s",
-                stable_device_registry_id,
-                stable_device_id,
-            )
-
-            api.register_entity(
-                status_device_id,
-                status_enum,
-                device_name,
-                command_device_id=command_device_id,
-                command_enum=command_enum,
-                secondary_status_identities=secondary_status_identities,
-            )
-
-            _LOGGER.debug("Creating cover entity for device %s", stable_device_id)
             async_add_entities(
                 [
-                    SchellenbergCover(
+                    SchellenbergGroupCover(
                         api=api,
-                        device_id=stable_device_id,
-                        device_enum=command_enum,
-                        device_name=device_name,
-                        blind_id=blind_id,
-                        device_data=subentry.data,
-                        config_entry_id=entry.entry_id,
-                        command_device_id=command_device_id,
-                        status_device_id=status_device_id,
-                        status_enum=status_enum,
-                        status_identity_source=str(status_identity_source or "legacy"),
-                        secondary_status_identities=secondary_status_identities,
-                        invert_direction=bool(
-                            subentry.data.get(CONF_INVERT_DIRECTION, False)
-                        ),
-                        is_newly_registered_entity=is_newly_registered_entity,
-                        config_subentry_id=subentry.subentry_id,
+                        subentry_id=group_subentry.subentry_id,
+                        group_name=group_name,
+                        group_device_id=group_device_id,
+                        group_enum=group_enum,
                     )
                 ],
-                config_subentry_id=subentry.subentry_id,
+                config_subentry_id=group_subentry.subentry_id,
             )
     except Exception:
         _LOGGER.exception("Error setting up cover platform")
@@ -502,10 +580,11 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         self._full_travel_resync_direction: str | None = None
         # Wall-clock time of the last motor position report actually
         # applied (see _handle_motor_position()) - exposed via
-        # extra_state_attributes for dashboards/automations, separate from
-        # self._position_source_kind's own richer, multi-valued history
-        # (which also covers calibration, manual sync, restored state,
-        # etc.) used by diagnostics.py and the Developer Tools page. Only
+        # extra_state_attributes for dashboards/automations, alongside
+        # self._position_source_kind, which separately carries its own
+        # richer, multi-valued history (covering calibration, manual sync,
+        # restored state, etc.) used by diagnostics.py and the Developer
+        # Tools page. Only
         # ever set on a genuine, guard-passing update, never on a report
         # _handle_motor_position() ignores or treats as a redundant
         # duplicate - see that method's own docstring for why updating it
@@ -805,6 +884,54 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                 )
             )
 
+        # One subscription per status identity this cover is registered
+        # under (primary, plus each secondary above) for api.py's own
+        # group-key dispatch (see SIGNAL_GROUP_DEVICE_EVENT's own comment
+        # in const.py and _find_group_registrations() in api.py): a
+        # remote's group key moves every motor taught to it with one RF
+        # frame that carries that remote's shared sender device_id but a
+        # different enum than any individual channel - this cover's own
+        # real channel enum with its high nibble cleared. Routed to
+        # exactly the same handler a direct, non-group frame on that same
+        # identity would use: _handle_event() when the group-matched
+        # identity is this cover's own primary one, _handle_secondary_
+        # activity() when it is a secondary one. The motor really did
+        # move (or stop) either way - a group key is still a real RF
+        # command reaching this motor, just dispatched to several covers
+        # at once instead of addressed to one - so a primary match earns
+        # the same full position tracking a direct primary frame would
+        # get. A secondary match goes through _handle_secondary_
+        # activity() unchanged, which is *not* a uniformly more limited
+        # path: a group-key press always carries a cleanly decodable up/
+        # down/stop command, so it takes that method's own first branch -
+        # the same full _apply_decoded_event() tracking a primary match
+        # gets, just labeled "secondary identity activity" in diagnostics
+        # - and only falls back to that method's cruder toggle-guess
+        # heuristic for a frame whose command byte doesn't decode at all,
+        # which a real group-key press never is. This supersedes an
+        # earlier, more conservative design choice from an earlier
+        # development pass that routed every group match through
+        # _handle_secondary_activity() regardless of its primary/
+        # secondary role - a deliberate change now, not a bug being
+        # reverted.
+        if self._status_device_id is not None and self._status_enum is not None:
+            self.async_on_remove(
+                async_dispatcher_connect(
+                    self.hass,
+                    f"{SIGNAL_GROUP_DEVICE_EVENT}_{self._status_device_id}_"
+                    f"{self._status_enum}",
+                    self._handle_event,
+                )
+            )
+        for group_device_id, group_enum in self._secondary_status_identities:
+            self.async_on_remove(
+                async_dispatcher_connect(
+                    self.hass,
+                    f"{SIGNAL_GROUP_DEVICE_EVENT}_{group_device_id}_{group_enum}",
+                    self._handle_secondary_activity,
+                )
+            )
+
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
@@ -827,6 +954,14 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                 self.hass,
                 SIGNAL_CALIBRATION_COMPLETED,
                 self._handle_calibration_completed,
+            )
+        )
+
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                SIGNAL_INVERT_DIRECTION_UPDATED,
+                self._handle_invert_direction_updated,
             )
         )
 
@@ -1102,6 +1237,35 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         )
 
         self.async_write_ha_state()
+
+    @callback
+    def _handle_invert_direction_updated(
+        self, subentry_id: str, invert_direction: bool
+    ) -> None:
+        """Apply a live CONF_INVERT_DIRECTION change without a hub reload.
+
+        SIGNAL_INVERT_DIRECTION_UPDATED is hub-wide (fired once per
+        `_on_entry_updated()` call, see that signal's own comment in
+        const.py), so it is matched against this entity's own
+        `_config_subentry_id` - the subentry_id payload lets this handler
+        identify its own subentry directly, without re-deriving any
+        device/command-identity fallback chain the way the primary/
+        secondary RF-identity signals above must.
+
+        `invert_direction` is not exposed via any state or
+        extra_state_attributes value, only consulted internally by
+        resolve_direction_command() the next time this cover actually
+        moves, so no self.async_write_ha_state() call is needed here.
+        """
+        if subentry_id != self._config_subentry_id:
+            return
+
+        self._invert_direction = invert_direction
+        _LOGGER.info(
+            "Device %s invert_direction updated to %s",
+            self._device_name,
+            invert_direction,
+        )
 
     async def _async_handle_hass_stop(self, _event: Event) -> None:
         """Freeze the current (estimated or motor-confirmed) position on HA shutdown."""
@@ -3108,3 +3272,183 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
                 target_position,
             )
             await self.async_close_cover(_preserve_target=True)
+
+
+class SchellenbergGroupCover(CoverEntity):
+    """A group cover (GimpArm/schellenberg_usb#117): one entity that moves
+    several already-paired shutters at once with a single RF command, via
+    a shared (device_id, enum) channel taught directly to each member's
+    own motor by SchellenbergGroupSubentryFlow's teach flow (config_flow.
+    py) - this stick's own fixed hub_id (api.py's hub_id property) paired
+    with a freshly reserved 0x01-0x0F enum (identities.reserve_group_
+    enum()), taught to every member the same teach_60/finish_40 way an
+    individual blind's own first pairing teaches its own enum (api.
+    pair_device_and_wait()). **Redesigned in review**: an earlier version
+    of this class used a device_id/enum *captured* by listening to a real
+    remote's own group-key press - see SchellenbergGroupSubentryFlow's
+    own class docstring for why that could never actually have moved a
+    real, stick-paired motor. This shared channel is unrelated to, but
+    shaped exactly like, a Schellenberg remote's own physical "group key"
+    - see api.py's _find_group_registrations() for that separate, passive
+    recognition feature, which reacts only to a REAL remote's own
+    group-key frame, never to anything this entity itself sends (see
+    below for why).
+
+    Deliberately much simpler than SchellenbergCover: no calibration, no
+    travel-time tracking, and - unlike every other cover in this
+    integration - no independently tracked position of its own, and no
+    way to ever acquire one either: _handle_message() (api.py) is only
+    ever invoked from incoming serial data, with no loopback path from
+    this entity's own api.control_blind() writes back into it, so sending
+    a command through this entity can never itself be recognized as an
+    incoming frame by _find_group_registrations() or anything else that
+    updates a member's tracked position. Inventing a precise percentage
+    here, with no real position source behind it, would be dishonest -
+    instead this reports only the coarse, optimistic open/closed/unknown
+    state implied by whichever command was last actually sent, via Home
+    Assistant's own ATTR_ASSUMED_STATE convention for exactly this kind of
+    fire-and-forget actuator.
+
+    **Fixed, traced from a real installation's two blinds that stopped
+    responding to their own individual commands after joining a group:**
+    a member's own position was never tracked by THIS entity in the
+    first place - that much, in the paragraph above, still holds - but
+    the further premise there that a member otherwise keeps updating
+    "the normal way" through its own SchellenbergCover no longer holds,
+    now that `SchellenbergGroupSubentryFlow`'s own `members` step
+    (`config_flow.py`) removes a member's own blind subentry - and with
+    it, that member's own cover entity entirely - the moment it is
+    selected to be taught this group's shared channel (see that step's
+    own docstring for why it happens unconditionally, at that point,
+    regardless of pairing method: a motor taught the new channel via its
+    own physical button is confirmed to lose its previous pairing, and
+    even where an already-paired remote's own button was reportedly used
+    instead, this integration has no way to confirm afterward that the
+    old pairing actually survived). A member therefore has no tracked
+    position anywhere in this integration once it has actually joined a
+    group, from any source - not this entity, and not its own former
+    cover either, since that no longer exists.
+
+    Every write goes straight through api.control_blind() - the same
+    direct, unretried, single-write primitive control_blind_stop() itself
+    falls back to, never control_blind_with_retry()/control_blind_stop()'s
+    own retry/resend/ack-wait machinery - since none of that machinery's
+    reason to exist (confirming and protecting *this* entity's own
+    tracked position against a lost write) applies to an entity that has
+    no tracked position to protect in the first place.
+    """
+
+    _attr_has_entity_name = True
+    _attr_assumed_state = True
+    _attr_supported_features = (
+        CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE | CoverEntityFeature.STOP
+    )
+
+    def __init__(
+        self,
+        *,
+        api: SchellenbergUsbApi,
+        subentry_id: str,
+        group_name: str,
+        group_device_id: str,
+        group_enum: str,
+    ) -> None:
+        """Initialize a group cover from its subentry's saved shared identity."""
+        self._api = api
+        self._subentry_id = subentry_id
+        self._group_device_id = group_device_id.upper()
+        self._group_enum = group_enum.upper()
+        self._attr_unique_id = f"{DOMAIN}_group_{subentry_id}"
+        self._attr_name = None
+        # None (unknown) until this entity actually sends an open/close
+        # itself - never assumed from nothing, and never corrected by a
+        # member's own real position (this entity has no subscription to
+        # any member's state; see the class docstring for why that
+        # member-level correction is unnecessary for this entity's own,
+        # deliberately coarse state).
+        self._attr_is_closed: bool | None = None
+        self._attr_device_info = dr.DeviceInfo(
+            identifiers={(DOMAIN, f"group_{subentry_id}")},
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to this group's own live shared-identity updates."""
+        await super().async_added_to_hass()
+
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                SIGNAL_GROUP_IDENTITY_UPDATED,
+                self._handle_group_identity_updated,
+            )
+        )
+
+    @callback
+    def _handle_group_identity_updated(
+        self, subentry_id: str, device_id: str, enum: str
+    ) -> None:
+        """Apply a live CONF_GROUP_DEVICE_ID/CONF_GROUP_ENUM change.
+
+        SIGNAL_GROUP_IDENTITY_UPDATED is hub-wide (fired once per
+        `_on_entry_updated()` call, see that signal's own comment in
+        const.py), so it is matched against this entity's own
+        `_subentry_id` - the subentry_id payload lets this handler
+        identify its own subentry directly, without re-deriving any
+        device/command-identity fallback chain.
+
+        The new identity is transmit-only (used by async_open_cover/
+        async_close_cover/async_stop_cover's own api.control_blind() calls
+        above) and is never reflected in this entity's state or
+        attributes, so no self.async_write_ha_state() call is needed here.
+        """
+        if subentry_id != self._subentry_id:
+            return
+
+        self._group_device_id = device_id.upper()
+        self._group_enum = enum.upper()
+        _LOGGER.info(
+            "Group cover %s shared identity updated to device_id=%s enum=%s",
+            self._subentry_id,
+            self._group_device_id,
+            self._group_enum,
+        )
+
+    async def async_open_cover(self, **kwargs: Any) -> None:
+        """Send one open command to the shared group identity."""
+        sent = await self._api.control_blind(
+            self._group_enum,
+            CMD_UP,
+            device_id=self._group_device_id,
+            source="cover",
+        )
+        if sent:
+            self._attr_is_closed = False
+        self.async_write_ha_state()
+
+    async def async_close_cover(self, **kwargs: Any) -> None:
+        """Send one close command to the shared group identity."""
+        sent = await self._api.control_blind(
+            self._group_enum,
+            CMD_DOWN,
+            device_id=self._group_device_id,
+            source="cover",
+        )
+        if sent:
+            self._attr_is_closed = True
+        self.async_write_ha_state()
+
+    async def async_stop_cover(self, **kwargs: Any) -> None:
+        """Send one stop command to the shared group identity.
+
+        Leaves self._attr_is_closed exactly as it was: a stop can land
+        anywhere between fully open and fully closed, and this entity has
+        no real position estimate to update it with - see the class
+        docstring for why that is never invented here.
+        """
+        await self._api.control_blind(
+            self._group_enum,
+            CMD_STOP,
+            device_id=self._group_device_id,
+            source="cover",
+        )
+        self.async_write_ha_state()

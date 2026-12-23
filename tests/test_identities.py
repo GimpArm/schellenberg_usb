@@ -20,9 +20,11 @@ from custom_components.schellenberg_usb.identities import (
     _CLOSING_LEG_PHASES,
     _OPENING_LEG_PHASES,
     _PHASE_CONFIRMING_COMMANDS,
+    enum_reduces_to_group_enum,
     normalize_status_identities,
     normalize_status_identity,
     parse_status_identities_text,
+    reserve_group_enum,
     resolve_blind_identities,
     summarize_status_discovery_frames,
 )
@@ -886,3 +888,59 @@ def test_resolve_blind_identities_orders_primary_before_secondary() -> None:
 
     assert result["status_identities"] == (("ABCDEF", "01"), ("111111", "02"))
     assert result["secondary_status_identities"] == (("111111", "02"),)
+
+
+def test_enum_reduces_to_group_enum_matches_high_nibble_cleared() -> None:
+    """The two real-world examples from GimpArm/schellenberg_usb#117: a
+    channel enum's high nibble cleared equals the group enum, case- and
+    digit-count-insensitively, since both callers normalize their own
+    inputs loosely before reaching this function.
+    """
+    assert enum_reduces_to_group_enum("23", "03") is True
+    assert enum_reduces_to_group_enum("33", "03") is True
+    assert enum_reduces_to_group_enum("53", "03") is True
+    # Case-insensitive and single-digit hex are both accepted, like
+    # int(..., 16) itself already is.
+    assert enum_reduces_to_group_enum("D3", "03") is True
+    assert enum_reduces_to_group_enum("3", "03") is True
+
+
+def test_reserve_group_enum_returns_lowest_unused_in_group_range() -> None:
+    """With nothing reserved yet, the very first group ever created on a
+    hub gets "01" - the lowest value in the 0x01-0x0F range this function
+    is scoped to (see its own docstring for why 0x00 itself is excluded,
+    and why the range above that is safe from ever colliding with an
+    individual blind's own enum).
+    """
+    assert reserve_group_enum([]) == "01"
+
+
+def test_reserve_group_enum_never_reserves_0x00() -> None:
+    """Regression: 0x00 is not a valid device enumerator for this
+    protocol (see reserve_group_enum()'s own docstring), but it used to
+    be the first candidate this function tried, since range(0x10) starts
+    at 0 - so the very first group on a hub got "00" taught to it, a
+    value real hardware was never documented to accept. Nothing here
+    excludes "00" through existing_group_enums or existing_blind_enums;
+    the only thing keeping it out is the candidate range itself no
+    longer including it.
+
+    Checked here right at the opposite edge from the empty-input case
+    above, not just the trivial one: fourteen of the fifteen valid
+    candidates ("01"-"0E") are already used, leaving only "0F" - proving
+    the scan never wraps or falls through to "00" even with the range
+    nearly exhausted, which the empty-input case alone can't rule out.
+    """
+    fourteen_used = [f"{value:02X}" for value in range(0x01, 0x0F)]
+    assert reserve_group_enum(fourteen_used, []) == "0F"
+
+
+def test_reserve_group_enum_never_returns_an_individual_blind_enum() -> None:
+    """A blind's own individual command enum (always 0x10 or higher, see
+    PAIRING_DEVICE_ENUM_START in const.py) is never mistakenly treated as
+    already occupying a group channel, since it falls entirely outside
+    the 0x01-0x0F range this function ever hands out or even looks at -
+    passing a pile of them in changes nothing about what gets reserved.
+    """
+    individual_blind_enums = ["10", "11", "23", "FF"]
+    assert reserve_group_enum(individual_blind_enums) == "01"
