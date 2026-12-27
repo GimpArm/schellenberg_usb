@@ -469,6 +469,135 @@ def test_summarize_status_discovery_frames_excludes_foreign_identity_by_default(
     assert result["groups"] == [result["primary"]]
 
 
+def test_summarize_status_discovery_known_elsewhere_loses_primary() -> None:
+    """A candidate already known elsewhere (known_elsewhere_device_ids)
+    must not become primary over a candidate that is not - even when its
+    own phase_confirmed_frame_count is higher.
+
+    Regression test for a real calibration run: an already-paired remote
+    (device_id 7953A7, already controlling other blinds under other
+    enums) was, this time, teaching a *new* channel (enum 33) onto a
+    fresh motor (device_id 01A476, enum 08) - so exclude_device_ids's own
+    exact-(device_id, enum)-tuple matching does not exclude 7953A7/33 at
+    all (it is, by design, a brand-new identity - see that parameter's own
+    docstring). Held down for both calibration legs, the remote
+    retransmitted far more phase-confirming frames than the motor ever
+    echoed, and used to win primary outright - silently handing the new
+    blind's live position tracking to the *remote*, with the motor's own
+    status identity demoted to secondary, exactly backwards from what the
+    person configuring this expects: the motor should always be primary,
+    the remote always secondary.
+    """
+    frames = [
+        # The remote: many retransmissions in both legs, no fewer than
+        # the real motor below - this is the volume the fix must not let
+        # win on its own merit.
+        *(
+            {
+                "device_id": "7953A7",
+                "enum": "33",
+                "command": "01",
+                "phase": "opening",
+            }
+            for _ in range(6)
+        ),
+        *(
+            {
+                "device_id": "7953A7",
+                "enum": "33",
+                "command": "02",
+                "phase": "closing",
+            }
+            for _ in range(6)
+        ),
+        # The motor: its own, much sparser status echoes - genuinely new,
+        # not known under any other enum.
+        {
+            "device_id": "01A476",
+            "enum": "08",
+            "command": "01",
+            "phase": "opening",
+        },
+        {
+            "device_id": "01A476",
+            "enum": "08",
+            "command": "02",
+            "phase": "closing",
+        },
+    ]
+
+    result = summarize_status_discovery_frames(
+        frames, known_elsewhere_device_ids=frozenset({"7953A7"})
+    )
+
+    assert result["primary"] is not None
+    assert result["primary"]["device_id"] == "01A476"
+    assert [group["device_id"] for group in result["secondary"]] == ["7953A7"]
+
+
+def test_summarize_status_discovery_known_elsewhere_wins_if_sole_candidate() -> None:
+    """known_elsewhere_device_ids only ever demotes a candidate relative to
+    a *better* one - with nothing else captured at all, a known-elsewhere
+    device_id is still accepted as primary rather than leaving the blind
+    with no position tracking. Covers the fallback path in
+    summarize_status_discovery_frames() where filtering out every known-
+    elsewhere candidate would leave nothing to choose from.
+    """
+    frames = [
+        {
+            "device_id": "7953A7",
+            "enum": "33",
+            "command": "01",
+            "phase": "opening",
+        },
+        {
+            "device_id": "7953A7",
+            "enum": "33",
+            "command": "02",
+            "phase": "closing",
+        },
+    ]
+
+    result = summarize_status_discovery_frames(
+        frames, known_elsewhere_device_ids=frozenset({"7953A7"})
+    )
+
+    assert result["primary"] is not None
+    assert result["primary"]["device_id"] == "7953A7"
+    assert result["secondary"] == []
+
+
+def test_summarize_status_discovery_known_elsewhere_defaults_to_no_effect() -> None:
+    """With known_elsewhere_device_ids left at its default (empty set) -
+    every call site except calibration's own, and every test above this
+    one in this file - the new preference must be a complete no-op: the
+    higher-frame-count candidate still wins primary exactly as before this
+    parameter existed.
+    """
+    frames = [
+        *(
+            {
+                "device_id": "7953A7",
+                "enum": "33",
+                "command": "01",
+                "phase": "opening",
+            }
+            for _ in range(6)
+        ),
+        {
+            "device_id": "01A476",
+            "enum": "08",
+            "command": "01",
+            "phase": "opening",
+        },
+    ]
+
+    result = summarize_status_discovery_frames(frames)
+
+    assert result["primary"] is not None
+    assert result["primary"]["device_id"] == "7953A7"
+
+
 def test_summarize_status_discovery_frames_full_sequence_admits_foreign_id() -> None:
     """The first exception to the exclusion above: a foreign identity
     whose own commands fully reproduce the instructed press order ("OPEN,

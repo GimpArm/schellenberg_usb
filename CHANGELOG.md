@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.12.1
+
+* **Fixed:** pairing could accept an already-paired remote's own chatter instead of the actual new motor. A weak candidate (device_id known under another enum, or an `ss` frame itself carrying `CMD_PAIR`/`CMD_ALLOW_PAIRING`) is now held for a short grace window (`PAIRING_WEAK_CANDIDATE_GRACE_SECONDS`, `const.py`) so a stronger candidate can preempt it.
+* **Fixed:** calibration could save an already-paired remote as a blind's primary status identity instead of its motor. A candidate already registered to another blind is no longer chosen as primary while a better one exists (`known_elsewhere_device_ids`, `identities.py`/`config_flow.py`).
+* **Fixed:** the "status identity collision" repair issue never cleared itself once the conflict was resolved. `_register_status_identity()` now clears it via `ir.async_delete_issue()` on the next collision-free registration.
+* **Fixed:** a group-key press for an already-registered cover could be swallowed as a weak pairing candidate while an unrelated pairing attempt was open, instead of reaching that cover.
+* **Fixed:** the connection sensor went "Unavailable" instead of showing "disconnected" whenever the stick disconnected.
+* **Fixed:** setting a cover's position to 0 silently did nothing when its position was not yet known, instead of closing it.
+* **Fixed:** a new group-cover's channel reservation ignored any blind whose own stored device_id differed from the hub's (legacy-capture blinds) when checking for a collision - even though every blind's real on-air sender is the hub's own fixed ID regardless of its stored one. Those blinds are now counted too.
+* **Fixed:** a still-active calibration leg (legitimately waiting up to `CALIBRATION_TIMEOUT` for the person to move the blind by hand, twice per leg) could have its capture buffer silently reclaimed and corrupted by a second flow after only 120 seconds. The staleness window is now derived from `CALIBRATION_TIMEOUT` so it can never again fall short of how long one capture may honestly stay open.
+* **Fixed:** editing a blind could save a command enum already used by another blind with no warning, as long as its own stored `command_device_id` text differed - even though every blind's real on-air command only ever carries its hub's own fixed `hub_id` and an enum, so two blinds sharing an enum move together regardless of what device_id either has stored. The duplicate check now compares `command_enum` alone.
+* **Fixed:** a remote's teach-in frame could be misread as an ordinary movement command whenever its retransmission counter byte happened to coincide with 00/01/02/40 (about 1 in 64 of its possible values), because `CMD_PAIR` (0x60) was missing from the set of recognized status-command bytes.
+* **Fixed:** a genuine motor-position report from an unrelated, already-paired blind could incorrectly resolve a pending pairing attempt. Only a bare pairing/list response can resolve it now.
+* **Fixed:** "Discover status from the original remote" (Developer Tools and the pairing wizard's own confirmation step) could save an already-paired remote as a blind's primary status identity instead of its own motor, demoting the motor to secondary - the same `known_elsewhere_device_ids` preference calibration already had is now applied here too.
+
 ## v1.12.0
 
 Two new features, both halves of GimpArm/schellenberg_usb#117: a Schellenberg remote's "group key" - the same sender/device ID as its individual channels, but a different enum, that moves every motor taught to it with one RF frame - is now recognized on receive and usable to build a new entity that sends one.

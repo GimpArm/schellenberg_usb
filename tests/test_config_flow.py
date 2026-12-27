@@ -2851,12 +2851,20 @@ async def test_edit_rejects_a_negative_stop_resend_delay(
 async def test_edit_rejects_a_device_id_already_used_by_another_blind(
     hass: HomeAssistant, connected_api: SchellenbergUsbApi
 ) -> None:
+    """**Fixed:** this used to give "other" the *same* device_id too, only
+    actually proving a full (device_id, enum) match is rejected - which a
+    enum-only comparison would reject just the same, so it could never
+    have caught a regression back to the old, wrong tuple comparison.
+    "other" now has a different device_id, same enum, as the submitted
+    edit: control_blind() never puts any device_id on the wire at all
+    (always transmits as this stick's own fixed hub_id - see that
+    method's own comment in api.py), so enum alone is what actually
+    collides on real hardware, regardless of either blind's own stored
+    device_id. See async_step_edit()'s own comment on this check for the
+    full history.
+    """
     entry = _build_hub_entry(hass, connected_api)
     blind = _add_existing_blind(hass, entry)
-    # Same enum as the submitted edit below, not just the same device_id -
-    # a multi-channel remote's single sender ID legitimately identifies more
-    # than one blind, so only a full (device_id, enum) match is a real
-    # collision under the corrected per-identity comparison. Found in review.
     other = ConfigSubentry(
         data=MappingProxyType(
             {CONF_DEVICE_ID: "112233", CONF_DEVICE_ENUM: DEVICE_ENUM}
@@ -2875,7 +2883,7 @@ async def test_edit_rejects_a_device_id_already_used_by_another_blind(
         result["flow_id"],
         user_input={
             CONF_DEVICE_NAME: "Living Room Blind",
-            CONF_DEVICE_ID: "112233",
+            CONF_DEVICE_ID: "445566",
             CONF_DEVICE_ENUM: DEVICE_ENUM,
             CONF_OPEN_TIME_SECONDS: 20.0,
             CONF_CLOSE_TIME_SECONDS: 18.0,
@@ -4165,6 +4173,34 @@ def test_group_subentry_translations_cover_every_abort_and_error_it_can_raise() 
             assert group["error"][key].strip(), (filename, key)
 
 
+def test_test_command_service_fields_are_translated_in_every_language() -> None:
+    """An independent review found `services.test_command` had a `name`/
+    `description` of its own in every language, but none of its four
+    `fields` (device_id, enum, command, config_entry_id) - so Developer
+    Tools > Actions showed the raw English field names/descriptions from
+    services.yaml regardless of the configured language. Pins the fix: a
+    translated `name`/`description` for each field, in every language.
+    """
+    integration_dir = (
+        Path(__file__).parent.parent / "custom_components" / "schellenberg_usb"
+    )
+    required_field_keys = {"device_id", "enum", "command", "config_entry_id"}
+    for filename in (
+        "strings.json",
+        "translations/de.json",
+        "translations/en.json",
+        "translations/es.json",
+        "translations/fr.json",
+    ):
+        with (integration_dir / filename).open(encoding="utf-8") as handle:
+            doc = json.load(handle)
+        fields = doc["services"]["test_command"]["fields"]
+        assert set(fields.keys()) == required_field_keys, filename
+        for key in required_field_keys:
+            assert fields[key]["name"].strip(), (filename, key)
+            assert fields[key]["description"].strip(), (filename, key)
+
+
 def test_calibration_method_choice_menu_options_capitalization() -> None:
     """ "test_motor" keeps this step's own deliberate lowercase-initial
     convention, unconventional but intentional (a plural noun is
@@ -4429,3 +4465,96 @@ def test_set_position_manual_names_the_selected_blind_by_the_field_too() -> None
         "Die aktuell erfasste Position"
         in _load_step("de", "set_position_manual")["description"]
     )
+
+
+# ---------------------------------------------------------------------------
+# _foreign_capture_known_device_ids(): the bare-device_id sibling of
+# _foreign_capture_device_ids(), added for calibration's known_elsewhere_
+# device_ids preference (identities.py's summarize_status_discovery_
+# frames()) - see that parameter's own docstring in identities.py and this
+# function's own docstring in config_flow.py for why calibration's primary-
+# status choice needs device_id-only matching, unlike the full-identity
+# exclusion _foreign_capture_device_ids() already provides.
+# ---------------------------------------------------------------------------
+
+
+async def test_foreign_capture_known_device_ids_collects_bare_ids_from_other_blinds(
+    hass: HomeAssistant, connected_api: SchellenbergUsbApi
+) -> None:
+    """Every other blind's command/status device_id, enum dropped - a
+    multi-channel remote already controlling other blinds is recognizable
+    as "that same remote" on any enum, not just the ones already on file.
+    """
+    entry = _build_hub_entry(hass, connected_api)
+    remote_channel = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_DEVICE_ID: "7953A7",
+                CONF_DEVICE_ENUM: "11",
+                CONF_STATUS_DEVICE_ID: "7953A7",
+                CONF_STATUS_ENUM: "11",
+                CONF_OPEN_TIME: 20.0,
+                CONF_CLOSE_TIME: 18.0,
+                CONF_INVERT_DIRECTION: False,
+            }
+        ),
+        subentry_type=SUBENTRY_TYPE_BLIND,
+        title="Living Room Blind",
+        unique_id="7953A7_11",
+    )
+    hass.config_entries.async_add_subentry(entry, remote_channel)
+    other_motor = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_DEVICE_ID: "AABBCC",
+                CONF_DEVICE_ENUM: "05",
+                CONF_STATUS_DEVICE_ID: "AABBCC",
+                CONF_STATUS_ENUM: "05",
+                CONF_OPEN_TIME: 20.0,
+                CONF_CLOSE_TIME: 18.0,
+                CONF_INVERT_DIRECTION: False,
+            }
+        ),
+        subentry_type=SUBENTRY_TYPE_BLIND,
+        title="Bedroom Blind",
+        unique_id="AABBCC",
+    )
+    hass.config_entries.async_add_subentry(entry, other_motor)
+
+    known_ids = config_flow_module._foreign_capture_known_device_ids(entry)
+
+    assert known_ids == frozenset({"7953A7", "AABBCC"})
+
+
+async def test_foreign_capture_known_device_ids_excludes_this_same_subentry(
+    hass: HomeAssistant, connected_api: SchellenbergUsbApi
+) -> None:
+    """A blind's own already-persisted device_id must never count against
+    its own recalibration - only an *other* subentry's device_ids may, via
+    exclude_subentry_id, mirroring _foreign_capture_device_ids()'s own
+    exclude_subentry_id handling. Without this, a motor's own command
+    device_id (set during pairing, before calibration ever runs) would make
+    calibration see its own device_id as "known elsewhere" and wrongly
+    demote its own motor out of primary.
+    """
+    entry = _build_hub_entry(hass, connected_api)
+    own_blind = _add_existing_blind(hass, entry)
+
+    known_ids = config_flow_module._foreign_capture_known_device_ids(
+        entry, exclude_subentry_id=own_blind.subentry_id
+    )
+
+    assert known_ids == frozenset()
+
+
+async def test_foreign_capture_known_device_ids_empty_on_a_fresh_hub(
+    hass: HomeAssistant, connected_api: SchellenbergUsbApi
+) -> None:
+    """The first blind ever paired on a fresh hub has no "other blinds" to
+    compare against - an empty result, same as _foreign_capture_device_
+    ids() returns in this case, so summarize_status_discovery_frames()'s
+    own known-elsewhere preference is a no-op for it.
+    """
+    entry = _build_hub_entry(hass, connected_api)
+
+    assert config_flow_module._foreign_capture_known_device_ids(entry) == frozenset()

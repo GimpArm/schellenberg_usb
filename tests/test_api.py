@@ -3633,6 +3633,70 @@ def test_register_entity_status_identity_collision_raises_a_repair_issue(
     }
 
 
+def test_register_entity_status_identity_collision_clears_once_resolved(
+    connected_api: SchellenbergUsbApi,
+    connected_api_factory: Callable[..., SchellenbergUsbApi],
+) -> None:
+    """A collision issue must not outlive the collision that raised it.
+
+    Regression test: raising the "status_identity_collision" repair issue
+    had no matching cleanup anywhere in the integration, so once raised it
+    stayed in Settings -> System -> Repairs forever - surviving even a
+    reload/restart that happened with the conflict already fixed, since
+    nothing ever called ir.async_delete_issue() for it. register_entity()
+    runs once per entity on every hub setup, so the fix for this is to
+    treat a registration pass that finds *no* collision as the signal to
+    clear any issue a previous pass may have raised for that identity.
+
+    Simulated here as the real-world fix would actually happen: the user
+    corrects "Bedroom Blind"'s status identity away from the one it
+    collided on, and the hub reloads. A reload tears down the old
+    SchellenbergUsbApi entirely and builds a fresh one with empty
+    _registered_entity_keys/_registered_devices - unlike re-calling
+    register_entity() again on the *same* instance, which would just
+    collide a second time in the opposite direction and defeat the point
+    of this test - so the "after" half uses a second, independent api
+    instance from connected_api_factory, sharing the same hass (and so
+    the same issue registry) the way a real reload would.
+    """
+    connected_api.register_entity("AAAAAA", "10", "Living Room Blind")
+    connected_api.register_entity("AAAAAA", "10", "Bedroom Blind")
+    registry = issue_registry.async_get(connected_api.hass)
+    assert registry.async_get_issue(DOMAIN, "status_identity_collision_AAAAAA_10")
+
+    # Simulate the reload a fixed configuration triggers: a fresh api
+    # instance (empty registries, same hass) registers every entity again,
+    # "Bedroom Blind" now on a different, non-colliding identity.
+    reloaded_api = connected_api_factory()
+    reloaded_api.register_entity("AAAAAA", "10", "Living Room Blind")
+    reloaded_api.register_entity("BBBBBB", "20", "Bedroom Blind")
+
+    assert (
+        registry.async_get_issue(DOMAIN, "status_identity_collision_AAAAAA_10") is None
+    )
+
+
+def test_register_entity_without_a_collision_never_raises_an_issue(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """An ordinary, collision-free registration must not touch the registry.
+
+    Covers the "no collision" branch of _register_status_identity() on an
+    identity that was never registered before at all - distinct from the
+    reload case above, where an issue already existed and had to be
+    cleared. async_delete_issue() is a documented no-op when no matching
+    issue exists, so this should be unaffected either way, but asserting
+    it explicitly guards against a future change making that call
+    conditional on an issue actually existing.
+    """
+    connected_api.register_entity("AAAAAA", "10", "Living Room Blind")
+
+    registry = issue_registry.async_get(connected_api.hass)
+    assert (
+        registry.async_get_issue(DOMAIN, "status_identity_collision_AAAAAA_10") is None
+    )
+
+
 def test_initialize_next_device_enum_resumes_from_whichever_is_higher(
     connected_api: SchellenbergUsbApi,
 ) -> None:
@@ -4153,18 +4217,93 @@ async def test_handle_message_ss_frame_resolves_pairing_future_for_unknown_devic
     assert received == []
 
 
-async def test_handle_message_ss_frame_pairs_second_channel_of_known_remote(
-    connected_api: SchellenbergUsbApi,
+async def test_handle_message_ss_frame_unknown_device_teach_command_is_weak(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A second channel of an already-paired remote must still pair.
+    """A never-seen device_id is not automatically a strong candidate: an
+    "ss" frame whose own command is CMD_PAIR or CMD_ALLOW_PAIRING is held
+    as weak even with nothing registered anywhere yet.
+
+    Regression test for the very first pairing ever attempted on a fresh
+    hub (the "device_id_known_under_other_enum" check below has nothing
+    to compare against yet, since _registered_entity_keys/
+    _registered_devices are both still empty) - a real captured pairing
+    session showed exactly this: an unrelated remote repeating its own
+    CMD_ALLOW_PAIRING (0x40) frame roughly every 110ms - consistent with
+    its programming button being held - was a "never seen" device_id just
+    as much as the actual new motor would have been, and so used to be
+    accepted on the very first such frame received after pairing mode
+    went live, with no grace window at all. See test_handle_message_ss_
+    frame_resolves_pairing_future_for_unknown_device above for the
+    contrasting "never-seen device_id sending an ordinary movement
+    command" case, which is still accepted immediately - the distinction
+    this test exists to draw is about the command, not the device_id.
+    """
+    monkeypatch.setattr(api_module, "PAIRING_WEAK_CANDIDATE_GRACE_SECONDS", 0.01)
+    assert not connected_api._registered_entity_keys
+    assert not connected_api._registered_devices
+    connected_api._pairing_future = connected_api.hass.loop.create_future()
+
+    connected_api._handle_message(
+        "ss" + "43" + "7953A7" + CMD_ALLOW_PAIRING + "00000000"
+    )
+
+    assert not connected_api._pairing_future.done()
+    assert connected_api._pairing_weak_candidate_id == "7953A7"
+
+    await asyncio.sleep(0.03)  # outlast the shortened grace window above
+
+    assert connected_api._pairing_future.done()
+    assert connected_api._pairing_future.result() == "7953A7"
+
+
+async def test_handle_message_ss_frame_unknown_device_pair_command_is_weak(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same as above, for CMD_PAIR (0x60) - the other teach-related command
+    byte, sent by a remote itself being taught a new channel.
+    """
+    monkeypatch.setattr(api_module, "PAIRING_WEAK_CANDIDATE_GRACE_SECONDS", 0.05)
+    connected_api._pairing_future = connected_api.hass.loop.create_future()
+
+    connected_api._handle_message("ss" + "43" + "7953A7" + CMD_PAIR + "00000000")
+    assert not connected_api._pairing_future.done()
+
+    # A genuinely new device_id sending an ordinary movement command still
+    # preempts it immediately, same as it would a device-id-based weak
+    # candidate - see test_handle_message_ss_frame_stronger_candidate_
+    # preempts_weak_one above.
+    connected_api._handle_message("ss" + "08" + "5755AA" + CMD_DOWN + "00000000")
+
+    assert connected_api._pairing_future.done()
+    assert connected_api._pairing_future.result() == "5755AA"
+
+
+async def test_handle_message_ss_frame_pairs_second_channel_of_known_remote(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second channel of an already-paired remote must still pair -
+    eventually, after its grace window elapses with nothing stronger
+    turning up.
 
     Regression test: a hand transmitter that reuses one sender ID across
     all its channels - distinguished only by the enum byte - used to
     never get a second channel paired once the first was already
     registered, because the pairing-candidate check compared device_id
     alone, so every other channel of that same remote looked "already
-    known" and the pairing future never resolved.
+    known" and the pairing future never resolved. Fixed for that case in
+    v1.8.0, but that same "already known under a different enum" signal
+    is now also treated as a *weak* pairing candidate (see
+    PAIRING_WEAK_CANDIDATE_GRACE_SECONDS's own comment in const.py) -
+    teaching a new channel onto this exact remote looks identical, at the
+    protocol level, to that same remote's own unrelated chatter arriving
+    while a *different*, brand-new motor is being paired directly. So this
+    still pairs, but only after the grace window, not on the very first
+    frame - see test_handle_message_ss_frame_resolves_pairing_future_for_
+    unknown_device above for the "genuinely new device_id, no grace delay"
+    case this one is deliberately different from.
     """
+    monkeypatch.setattr(api_module, "PAIRING_WEAK_CANDIDATE_GRACE_SECONDS", 0.01)
     connected_api.register_entity("EFE96F", "21", "Living Room Blind")
     connected_api._pairing_future = connected_api.hass.loop.create_future()
 
@@ -4172,8 +4311,211 @@ async def test_handle_message_ss_frame_pairs_second_channel_of_known_remote(
     # ("51" vs "21") - the exact collision this test exists to catch.
     connected_api._handle_message("ss" + "51" + "EFE96F" + CMD_STOP + "00000000")
 
+    # Not accepted on the spot - exactly the behavior this fix adds.
+    assert not connected_api._pairing_future.done()
+    assert connected_api._pairing_weak_candidate_id == "EFE96F"
+
+    await asyncio.sleep(0.03)  # outlast the shortened grace window above
+
     assert connected_api._pairing_future.done()
     assert connected_api._pairing_future.result() == "EFE96F"
+
+
+async def test_handle_message_ss_frame_group_key_is_never_a_pairing_candidate(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """A group-key press for an already-registered, different cover must
+    reach that cover's SIGNAL_GROUP_DEVICE_EVENT even while an unrelated
+    pairing attempt is open, not be swallowed as a weak pairing candidate.
+
+    Found in review: a group-key frame reuses its remote's device_id at a
+    *different*, reduced enum (see _find_group_registrations()'s own
+    docstring), so it has no exact (device_id, enum) match of its own -
+    exactly the shape the weak-candidate check above treats as a possible
+    new device. device_id_known_under_other_enum is necessarily true for
+    it too (group_registrations can only find a match by device_id in the
+    first place), so without this exclusion such a frame fell straight
+    into the weak-candidate path and returned before ever reaching the
+    group-event dispatch - silently dropping a real press meant for an
+    already-working cover for as long as pairing stayed open, and
+    eventually risking the remote's own device_id being accepted as the
+    new blind's pairing candidate instead if nothing else arrived in time.
+    """
+    connected_api.register_entity("AAAAAA", "23", "Real Group Member")
+    connected_api._pairing_future = connected_api.hass.loop.create_future()
+
+    received: list[str] = []
+
+    @callback
+    def _on_group(command: str) -> None:
+        received.append(command)
+
+    async_dispatcher_connect(
+        connected_api.hass, f"{SIGNAL_GROUP_DEVICE_EVENT}_AAAAAA_23", _on_group
+    )
+
+    # "03" is "23"'s own reduced group enum (high nibble cleared) - a
+    # group-key press for the registered "23" channel, not a new device.
+    connected_api._handle_message("ss" + "03" + "AAAAAA" + CMD_DOWN + "00000000")
+
+    assert received == [CMD_DOWN]
+    assert not connected_api._pairing_future.done()
+    assert connected_api._pairing_weak_candidate_id is None
+
+
+async def test_handle_message_ss_frame_sl_response_preempts_pending_weak_candidate(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real motor's own "sl" response must win immediately over an
+    already-pending weak "ss" candidate, instead of racing its grace
+    window - this is the actual bug-report scenario: an already-paired
+    remote's own CMD_ALLOW_PAIRING chatter on a not-yet-used channel
+    arriving before the real new motor's own "sl" list response.
+    """
+    monkeypatch.setattr(api_module, "PAIRING_WEAK_CANDIDATE_GRACE_SECONDS", 0.05)
+    connected_api.register_entity("EFE96F", "21", "Living Room Blind")
+    connected_api._pairing_future = connected_api.hass.loop.create_future()
+
+    connected_api._handle_message(
+        "ss" + "51" + "EFE96F" + CMD_ALLOW_PAIRING + "00000000"
+    )
+    assert not connected_api._pairing_future.done()
+    assert connected_api._pairing_weak_candidate_id == "EFE96F"
+
+    connected_api._handle_message("sl0000" + "5755AA" + "IGNORED")
+
+    assert connected_api._pairing_future.done()
+    assert connected_api._pairing_future.result() == "5755AA"
+    assert connected_api._pairing_grace_task is None
+
+    # The weak candidate's own grace task must not go on to resolve the
+    # future a second time once its window elapses.
+    await asyncio.sleep(0.1)
+    assert connected_api._pairing_future.result() == "5755AA"
+
+
+async def test_handle_message_sl_motor_position_report_never_resolves_pairing(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """A genuine "sl" motor-position report must never be accepted as a
+    pairing candidate, even though a bare "sl" pairing/list response from
+    an unrecognized device_id is accepted immediately.
+
+    Regression test: the pairing-candidate branch below the "sl" handler's
+    motor_report dispatch used to run unconditionally, so an entirely
+    unrelated, already-registered blind's own routine position report -
+    structurally indistinguishable from "a device announcing itself,
+    unambiguous evidence of a genuine pairing attempt" purely by virtue of
+    being an "sl" frame - could hijack a concurrent, unrelated pairing
+    attempt the moment that other blind happened to move. A position
+    report is validated by parse_motor_position_frame() before this ever
+    runs, so it is already known this is routine status traffic, not a
+    pairing announcement.
+    """
+    connected_api.register_entity("ABCDEF", "10", "Living Room Blind")
+    connected_api._pairing_future = connected_api.hass.loop.create_future()
+
+    connected_api._handle_message(_VALID_MOTOR_POSITION_FRAME)
+
+    assert not connected_api._pairing_future.done()
+
+
+async def test_handle_message_ss_frame_stronger_candidate_preempts_weak_one(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A genuinely new device_id arriving mid-grace-window must win over an
+    already-pending weak candidate - the same bug-report scenario as the
+    "sl" case above, but with the motor's own status frame arriving
+    instead of its "sl" response.
+    """
+    monkeypatch.setattr(api_module, "PAIRING_WEAK_CANDIDATE_GRACE_SECONDS", 0.05)
+    connected_api.register_entity("EFE96F", "21", "Living Room Blind")
+    connected_api._pairing_future = connected_api.hass.loop.create_future()
+
+    connected_api._handle_message(
+        "ss" + "51" + "EFE96F" + CMD_ALLOW_PAIRING + "00000000"
+    )
+    assert not connected_api._pairing_future.done()
+
+    connected_api._handle_message("ss" + "08" + "5755AA" + CMD_DOWN + "00000000")
+
+    assert connected_api._pairing_future.done()
+    assert connected_api._pairing_future.result() == "5755AA"
+
+    await asyncio.sleep(0.1)  # letting the original grace task elapse too
+    assert connected_api._pairing_future.result() == "5755AA"
+
+
+async def test_handle_message_ss_frame_later_weak_candidate_replaces_earlier_one(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second, different weak candidate seen before the first one's grace
+    window elapses must be the one eventually accepted - _resolve_pairing_
+    after_grace() re-reads the current weak candidate at wake-up time
+    rather than closing over the one that started the task.
+    """
+    monkeypatch.setattr(api_module, "PAIRING_WEAK_CANDIDATE_GRACE_SECONDS", 0.05)
+    connected_api.register_entity("EFE96F", "21", "Living Room Blind")
+    connected_api.register_entity("AABBCC", "15", "Kitchen Blind")
+    connected_api._pairing_future = connected_api.hass.loop.create_future()
+
+    connected_api._handle_message(
+        "ss" + "51" + "EFE96F" + CMD_ALLOW_PAIRING + "00000000"
+    )
+    assert connected_api._pairing_weak_candidate_id == "EFE96F"
+
+    connected_api._handle_message(
+        "ss" + "52" + "AABBCC" + CMD_ALLOW_PAIRING + "00000000"
+    )
+    assert connected_api._pairing_weak_candidate_id == "AABBCC"
+
+    await asyncio.sleep(0.1)
+
+    assert connected_api._pairing_future.done()
+    assert connected_api._pairing_future.result() == "AABBCC"
+
+
+async def test_pairing_finally_cancels_a_still_pending_grace_task(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pair_device_and_wait()'s own `finally` block must stop a still-
+    running grace countdown rather than letting it fire later against a
+    future from an attempt that has already ended - see
+    _cancel_pairing_grace_task()'s own docstring. Exercised here via the
+    overall pairing timeout firing first (PAIRING_TIMEOUT, shortened well
+    below the grace window), the same ending test_pair_device_and_wait_
+    times_out_when_nothing_responds above already covers for the no-
+    candidate-at-all case.
+    """
+    monkeypatch.setattr(api_module, "PAIRING_WEAK_CANDIDATE_GRACE_SECONDS", 10)
+    monkeypatch.setattr(api_module, "PAIRING_TIMEOUT", 0.02)
+    connected_api.register_entity("EFE96F", "21", "Living Room Blind")
+
+    task = asyncio.ensure_future(connected_api.pair_device_and_wait())
+    await asyncio.sleep(0)  # real yield: let it send "sp" and park on the future
+
+    connected_api._handle_message(
+        "ss" + "51" + "EFE96F" + CMD_ALLOW_PAIRING + "00000000"
+    )
+    grace_task = connected_api._pairing_grace_task
+    assert grace_task is not None
+    assert not grace_task.done()
+
+    result = await task  # times out well before the 10s grace window would fire
+
+    assert result is None
+    assert connected_api._pairing_grace_task is None
+    assert connected_api._pairing_weak_candidate_id is None
+    # _resolve_pairing_after_grace() itself catches CancelledError and
+    # returns cleanly rather than re-raising (see its own docstring), so
+    # the task ends up done with a plain None result, not in the
+    # "cancelled" state asyncio.Task.cancelled() reports - the behavior
+    # actually worth asserting is that cancel() interrupted its 10s sleep
+    # immediately instead of leaving it to run to completion.
+    await asyncio.sleep(0)  # let the cancellation actually propagate
+    assert grace_task.done()
+    assert grace_task.exception() is None
+    assert grace_task.result() is None
 
 
 async def test_handle_message_ss_frame_skips_capture_signal_when_no_capture_active(
@@ -4323,6 +4665,32 @@ async def test_start_status_frame_capture_reclaims_a_stale_capture(
     assert connected_api._status_discovery_phase == "opening"
     assert connected_api._status_discovery_frames == []
     assert any("stale" in record.message.lower() for record in caplog.records)
+
+
+async def test_start_status_frame_capture_never_reclaims_a_still_calibrating_capture(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """**Fixed:** STATUS_FRAME_CAPTURE_STALE_TIMEOUT_SECONDS used to be a
+    bare 120s, well under CALIBRATION_TIMEOUT (300s) - and a single
+    calibration leg awaits movement-start and then stop sequentially,
+    each up to CALIBRATION_TIMEOUT on its own, so a genuinely still-
+    running leg could legitimately keep this capture open past 120s long
+    before it could honestly be called abandoned. A second flow's claim
+    at that point used to succeed, silently corrupting the first flow's
+    capture. Simulates a capture just past the old 120s value - still
+    well within one real wait - and asserts it is correctly refused, not
+    reclaimed, as busy.
+    """
+    connected_api.start_status_frame_capture(phase="opening")
+    connected_api._status_discovery_started_at = (
+        dt_util.now() - timedelta(seconds=150)
+    ).isoformat()
+
+    with pytest.raises(RuntimeError, match="already active"):
+        connected_api.start_status_frame_capture(phase="closing")
+
+    # Untouched - not stolen.
+    assert connected_api._status_discovery_phase == "opening"
 
 
 async def test_handle_message_rftu_resolves_verify_future_and_records_mode(

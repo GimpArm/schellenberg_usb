@@ -566,6 +566,84 @@ async def test_discover_status_success_moves_to_confirmation(
     assert result["step_id"] == "confirm_status_discovery"
 
 
+async def test_discover_status_forwards_known_elsewhere_device_ids_for_new_pairing(
+    hass: HomeAssistant,
+) -> None:
+    """A brand-new pairing's own "Discover status" step must prefer this
+    blind's own, genuinely new motor over an already-known remote too -
+    not just calibration - so it passes known_elsewhere_device_ids through
+    to async_discover_status_identities() exactly like the two existing
+    calibration call sites already do (_foreign_capture_known_device_ids(),
+    config_flow.py). No subentry of its own exists yet at this point, so
+    every other blind already on the hub is a candidate to exclude from.
+    """
+    flow = make_flow(hass)
+    flow._pending_device_id = DEVICE_ID
+    flow._pending_device_name = "Kitchen Blind"
+    other_blind = make_subentry(
+        **{
+            CONF_COMMAND_DEVICE_ID: "7953A7",
+            CONF_COMMAND_ENUM: "11",
+            CONF_STATUS_DEVICE_ID: "7953A7",
+            CONF_STATUS_ENUM: "11",
+        }
+    )
+    flow._get_entry = MagicMock(
+        return_value=SimpleNamespace(
+            runtime_data=flow._api,
+            subentries={other_blind.subentry_id: other_blind},
+        )
+    )
+    flow._api.async_discover_status_identities = AsyncMock(
+        return_value={
+            "primary": None,
+            "secondary": [],
+            "unknown_commands": [],
+            "frames": [],
+        }
+    )
+
+    await flow.async_step_discover_status(user_input={})
+
+    flow._api.async_discover_status_identities.assert_awaited_once_with(
+        known_elsewhere_device_ids=frozenset({"7953A7"})
+    )
+
+
+async def test_discover_status_excludes_own_subentry_on_reconfigure(
+    hass: HomeAssistant,
+) -> None:
+    """Redoing "Discover status" on an already-paired blind (Developer
+    Tools) must not see its own already-persisted device_id as "known
+    elsewhere" - that would wrongly demote its own motor against itself,
+    mirroring _foreign_capture_known_device_ids()'s own exclude_subentry_id
+    handling in the two calibration call sites.
+    """
+    flow = make_flow(hass)
+    own_subentry = make_subentry()
+    flow._get_reconfigure_subentry = MagicMock(return_value=own_subentry)
+    flow._get_entry = MagicMock(
+        return_value=SimpleNamespace(
+            runtime_data=flow._api,
+            subentries={own_subentry.subentry_id: own_subentry},
+        )
+    )
+    flow._api.async_discover_status_identities = AsyncMock(
+        return_value={
+            "primary": None,
+            "secondary": [],
+            "unknown_commands": [],
+            "frames": [],
+        }
+    )
+
+    await flow.async_step_discover_status(user_input={})
+
+    flow._api.async_discover_status_identities.assert_awaited_once_with(
+        known_elsewhere_device_ids=frozenset()
+    )
+
+
 async def test_discover_status_unavailable_when_disconnected(
     hass: HomeAssistant,
 ) -> None:
@@ -951,7 +1029,9 @@ async def test_async_remove_releases_an_active_calibration_capture(
     flow.async_remove()
 
     connected_api.finish_status_frame_capture.assert_called_once_with(
-        end_reason="flow_removed", exclude_device_ids=frozenset()
+        end_reason="flow_removed",
+        exclude_device_ids=frozenset(),
+        known_elsewhere_device_ids=frozenset(),
     )
     # The capture is actually released - not merely asked to be - so a
     # different blind's own calibration/status-discovery flow could claim

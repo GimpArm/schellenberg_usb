@@ -683,6 +683,111 @@ async def test_calibration_excludes_other_blinds_frames_from_identity_result(
     )
 
 
+async def test_calibration_demotes_known_elsewhere_remote_from_primary(
+    hass: HomeAssistant,
+    connected_api: SchellenbergUsbApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shared remote teaching a *new* channel onto this blind must not win
+    primary over this blind's own real motor, even though its frames use a
+    not-yet-registered enum and so are untouched by the full-identity
+    exclude_device_ids check exercised above.
+
+    End-to-end exercise of known_elsewhere_device_ids's actual wiring -
+    async_step_calibrate() (config_flow.py) computing it via
+    _foreign_capture_known_device_ids() and _finish_calibration_capture()
+    (options_flow_calibration.py) reading it back off the selected device
+    and forwarding it to finish_status_frame_capture() - not just the
+    scoring logic in identities.py or the helper in config_flow.py in
+    isolation, each already covered directly by their own unit tests.
+    """
+    entry, blind = _build_hub_with_blind(hass, connected_api)
+    other_blind = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_DEVICE_ID: "779911",
+                CONF_DEVICE_ENUM: "05",
+                CONF_STATUS_DEVICE_ID: "779911",
+                CONF_STATUS_ENUM: "05",
+                CONF_OPEN_TIME: 15.0,
+                CONF_CLOSE_TIME: 14.0,
+                CONF_INVERT_DIRECTION: False,
+            }
+        ),
+        subentry_type=SUBENTRY_TYPE_BLIND,
+        title="Kitchen Blind",
+        unique_id="779911",
+    )
+    hass.config_entries.async_add_subentry(entry, other_blind)
+
+    result = await _start_calibrate_flow(hass, entry, blind)
+    wait_for_registration = _spy_on_dispatcher_connect(monkeypatch)
+
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={"initial_state": "closed"}
+    )
+    assert result["step_id"] == "calibration_open_instruction"
+
+    task = asyncio.ensure_future(
+        hass.config_entries.subentries.async_configure(result["flow_id"], user_input={})
+    )
+    await wait_for_registration()  # _wait_for_movement_start is now listening
+
+    # This blind's own motor: one genuine "up" frame.
+    connected_api._handle_message("ss10ABCDEF0100000000")
+
+    # The already-paired remote at "779911" (registered to the other blind
+    # under enum "05") being taught onto a not-yet-used channel, enum
+    # "11", of this blind - a different (device_id, enum) tuple from
+    # "779911"/"05", so exclude_device_ids (scoped to exact tuples) cannot
+    # catch it, yet it outscores the real motor's single frame above.
+    connected_api._handle_message("ss117799110100000000")
+    connected_api._handle_message("ss117799110100000001")
+    connected_api._handle_message("ss117799110100000002")
+
+    async_dispatcher_send(
+        hass,
+        SIGNAL_DEVICE_EVENT_CAPTURE,
+        DEVICE_ID,
+        DEVICE_ENUM,
+        EVENT_STARTED_MOVING_UP,
+    )
+    await wait_for_registration()  # _wait_for_stop_event is now listening
+    async_dispatcher_send(
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, DEVICE_ENUM, EVENT_STOPPED
+    )
+    result = await task
+    assert result["step_id"] == "calibration_close_instruction"
+
+    task = asyncio.ensure_future(
+        hass.config_entries.subentries.async_configure(result["flow_id"], user_input={})
+    )
+    await wait_for_registration()  # _wait_for_movement_start is now listening
+    async_dispatcher_send(
+        hass,
+        SIGNAL_DEVICE_EVENT_CAPTURE,
+        DEVICE_ID,
+        DEVICE_ENUM,
+        EVENT_STARTED_MOVING_DOWN,
+    )
+    await wait_for_registration()  # _wait_for_stop_event is now listening
+    async_dispatcher_send(
+        hass, SIGNAL_DEVICE_EVENT_CAPTURE, DEVICE_ID, DEVICE_ENUM, EVENT_STOPPED
+    )
+    result = await task
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "calibration_complete"
+    assert result["description_placeholders"] is not None
+    # Without known_elsewhere_device_ids reaching finish_status_frame_
+    # capture(), "779911/11" (3 frames) would outscore "ABCDEF/10" (1
+    # frame) and be stored as this blind's own primary status identity.
+    assert result["description_placeholders"]["primary_status_identity"] == "ABCDEF/10"
+    # known_elsewhere_device_ids only demotes a candidate from *primary* -
+    # it remains eligible, and strong enough, for secondary.
+    assert "779911" in result["description_placeholders"]["secondary_status_identities"]
+
+
 async def test_calibration_capture_survives_a_reload_mid_flow(
     hass: HomeAssistant,
     connected_api: SchellenbergUsbApi,

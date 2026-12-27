@@ -123,6 +123,20 @@ class SchellenbergConnectionSensor(SchellenbergBaseSensor):
         self._attr_unique_id = f"{entry.entry_id}_connection"
 
     @property
+    def available(self) -> bool:
+        """This sensor's whole purpose is reporting connection status, so -
+        unlike every other sensor in this module, via the base class's own
+        `available` - it must stay available precisely when disconnected
+        too. The base class's `self.api.is_connected` gate would otherwise
+        make the entity itself go "unavailable" the moment the stick
+        disconnects, which in Home Assistant's UI displays as the generic
+        "Unavailable" rather than this sensor's own "disconnected" value -
+        so the one state this sensor exists to show was never actually
+        reachable. Found in review.
+        """
+        return True
+
+    @property
     def native_value(self) -> str:
         """Return the connection status."""
         return "connected" if self.api.is_connected else "disconnected"
