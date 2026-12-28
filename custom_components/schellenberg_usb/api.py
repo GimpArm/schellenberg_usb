@@ -36,6 +36,7 @@ from .const import (
     MOVE_COMMAND_RESEND_DELAY_SECONDS,
     PAIRING_DEVICE_ENUM_START,
     PAIRING_TIMEOUT,
+    PAIRING_WEAK_CANDIDATE_GRACE_SECONDS,
     SIGNAL_DEVICE_EVENT,
     SIGNAL_DEVICE_EVENT_CAPTURE,
     SIGNAL_GROUP_DEVICE_EVENT,
@@ -317,10 +318,28 @@ def _interpret_status_command(command: str) -> str:
     }.get(command.upper(), "unknown")
 
 
-# The four values ever confirmed to appear in a real "ss" status frame's
+# The five values ever confirmed to appear in a real "ss" status frame's
 # command field, at either candidate byte position - see
 # _resolve_status_command()'s own docstring for why there are two.
-_KNOWN_STATUS_COMMAND_BYTES = frozenset({CMD_STOP, CMD_UP, CMD_DOWN, CMD_ALLOW_PAIRING})
+#
+# CMD_PAIR (0x60) was missing here until a review found it: a remote
+# broadcasting its own teach-in command (one of the most common frames on
+# the wire during any pairing session - see a real pairing log, where it
+# repeats every ~110ms for as long as the button is held) always has "60"
+# at message[10:12], but since "60" wasn't in this set, _resolve_status_
+# command() rejected it as the primary candidate and fell through to the
+# fallback position message[14:16] instead - which is a per-transmission
+# counter, not a command, and so ends up here as "known" purely by
+# coincidence whenever it happens to equal "00"/"01"/"02"/"40". One frame
+# in a real capture, ss437953A7600D0100C5, demonstrates this exactly: its
+# counter byte "01" coincided with CMD_UP, so the frame was misread as an
+# "open" command instead of the teach-in ("60") it actually was - roughly
+# 1 in 64 of a counter's possible values collide with one of the other
+# four bytes this way. Adding CMD_PAIR here lets "60" match directly at
+# the primary position, the same as the other four already do.
+_KNOWN_STATUS_COMMAND_BYTES = frozenset(
+    {CMD_STOP, CMD_UP, CMD_DOWN, CMD_ALLOW_PAIRING, CMD_PAIR}
+)
 
 
 def _resolve_status_command(message: str) -> str:
@@ -530,6 +549,15 @@ class SchellenbergUsbApi:
         self._connect_task: asyncio.Task[bool] | None = None
         self._pairing_future: asyncio.Future[str] | None = None
         self._pairing_active = False
+        # The device_id of the most recent "weak" pairing candidate seen
+        # while a stronger one is still being waited for (see
+        # PAIRING_WEAK_CANDIDATE_GRACE_SECONDS's own comment in const.py),
+        # and the task counting down that grace window. Both are reset to
+        # None by pair_device_and_wait() at the start of every fresh
+        # attempt and cleared again in that method's own `finally` block -
+        # see _cancel_pairing_grace_task().
+        self._pairing_weak_candidate_id: str | None = None
+        self._pairing_grace_task: asyncio.Task[None] | None = None
         # Set only by pair_device_and_wait() itself, each time it starts a
         # fresh attempt (so a previous attempt's outcome never leaks into
         # this one) - see that method's own comment on where this is set.
@@ -565,15 +593,13 @@ class SchellenbergUsbApi:
         # Serializes send_command() writes/bookkeeping so two commands
         # issued from different tasks (e.g. two blinds commanded at once)
         # can never interleave their writes or stomp on each other's retry
-        # tracking. _transmit_busy mirrors "the lock is currently held" for
-        # callers that want a plain bool. _transmitter_idle is cleared on
-        # "t1" (transmit started) and set on "t0" (transmit finished) or on
-        # a fresh connection; _wait_for_transmitter_idle() lets a multi-step
-        # sequence wait for it between steps. _busy_latched is a sticky
-        # fault flag - set when retries are exhausted or an idle-wait times
-        # out - that stays set until the next connect/disconnect.
+        # tracking. _transmitter_idle is cleared on "t1" (transmit started)
+        # and set on "t0" (transmit finished) or on a fresh connection;
+        # _wait_for_transmitter_idle() lets a multi-step sequence wait for
+        # it between steps. _busy_latched is a sticky fault flag - set when
+        # retries are exhausted or an idle-wait times out - that stays set
+        # until the next connect/disconnect.
         self._transmit_lock = asyncio.Lock()
-        self._transmit_busy = False
         self._transmitter_idle = asyncio.Event()
         self._transmitter_idle.set()
         self._busy_latched = False
@@ -1214,10 +1240,33 @@ class SchellenbergUsbApi:
                     *motor_report,
                 )
 
-            # If we're in pairing mode, accept ANY device response
-            # because the user is explicitly trying to pair RIGHT NOW
-            if self._pairing_future and not self._pairing_future.done():
+            # If we're in pairing mode, accept a bare "sl" list/pairing
+            # response immediately, without the "ss" frame handler's
+            # weak-candidate grace window below - it is the stick's own
+            # report of a device it is actively listening to right now
+            # (see the "sl" format comment above this handler), unlike a
+            # bare "ss" CMD_PAIR/CMD_ALLOW_PAIRING frame, which could just
+            # as easily be an unrelated remote's own teach chatter.
+            #
+            # This does NOT extend to a frame that was just dispatched as
+            # a motor_report above: parse_motor_position_frame() having
+            # validated it as a genuine position report means this is an
+            # ordinary status update from some *already-registered* motor
+            # going about its everyday movement, not a device announcing
+            # itself for pairing. A real pairing session can run
+            # concurrently with any other already-paired blind simply
+            # being moved, and that blind's own routine position reports
+            # must never be able to hijack an unrelated pairing attempt in
+            # progress - so such a frame is excluded from pairing
+            # candidacy entirely here, rather than being accepted
+            # immediately the way a bare pairing/list response is.
+            if (
+                motor_report is None
+                and self._pairing_future
+                and not self._pairing_future.done()
+            ):
                 _LOGGER.info("Pairing candidate detected device_id=%s", device_id)
+                self._cancel_pairing_grace_task()
                 self._pairing_future.set_result(device_id)
                 # Don't send dispatcher signal here - let the caller handle persistence
                 return
@@ -1387,13 +1436,83 @@ class SchellenbergUsbApi:
                     # identity - see async_step_user()'s docstring in
                     # config_flow.py), so device_id alone would mark every
                     # other channel of an already-paired remote as "known"
-                    # and block it from ever being paired.
+                    # and block it from ever being paired. group_
+                    # registrations additionally excludes a frame already
+                    # confirmed to be a legitimate group-key press for some
+                    # other, already-registered cover (found in review -
+                    # such a frame has no exact (device_id, enum) match of
+                    # its own, so without this it fell into the weak-
+                    # candidate handling just below and never reached the
+                    # group-event dispatch further down).
+                    #
+                    # An identity that is none of the above is new, but
+                    # that alone doesn't make it a trustworthy candidate:
+                    # it is held as a "weak" candidate for a short grace
+                    # window (PAIRING_WEAK_CANDIDATE_GRACE_SECONDS, see its
+                    # own comment in const.py) instead of accepted outright
+                    # - giving a stronger candidate (a never-seen device_id
+                    # sending an ordinary movement command, or the motor's
+                    # own "sl" response, handled unconditionally above) a
+                    # chance to preempt it - whenever its device_id is
+                    # already known under a *different* enum (an already-
+                    # paired remote/motor on a not-yet-used channel, which
+                    # a real captured session showed can equally be that
+                    # remote's own unrelated chatter elsewhere), or its own
+                    # command byte is CMD_PAIR/CMD_ALLOW_PAIRING (a remote
+                    # transmits those while being taught itself, not
+                    # something a motor reports about its own state - the
+                    # case a device_id check alone cannot catch: the very
+                    # first pairing ever on a fresh hub, nothing registered
+                    # anywhere yet to compare against). Either way, this
+                    # frame is held rather than resolving the future or
+                    # falling through to the registration/group-match
+                    # logging below - there's nothing more to do with it
+                    # while pairing is still deciding between candidates.
                     known_status_id = identity in self._registered_entity_keys
                     known_command_id = identity in self._registered_devices
-                    if not known_command_id and not known_status_id:
+                    if (
+                        not known_command_id
+                        and not known_status_id
+                        and not group_registrations
+                    ):
+                        device_id_known_under_other_enum = any(
+                            other_device_id == normalized_device_id
+                            for other_device_id, _ in (
+                                self._registered_entity_keys.keys()
+                                | self._registered_devices
+                            )
+                        )
+                        is_teach_related_command = normalized_command in (
+                            CMD_PAIR,
+                            CMD_ALLOW_PAIRING,
+                        )
+                        if device_id_known_under_other_enum or is_teach_related_command:
+                            if self._pairing_weak_candidate_id != device_id:
+                                _LOGGER.info(
+                                    "Weak pairing candidate detected "
+                                    "device_id=%s (%s) - waiting up to %ss "
+                                    "for a stronger candidate before "
+                                    "accepting it",
+                                    device_id,
+                                    "already known under a different enum"
+                                    if device_id_known_under_other_enum
+                                    else "sent a teach/pairing command itself",
+                                    PAIRING_WEAK_CANDIDATE_GRACE_SECONDS,
+                                )
+                            self._pairing_weak_candidate_id = device_id
+                            if (
+                                self._pairing_grace_task is None
+                                or self._pairing_grace_task.done()
+                            ):
+                                self._pairing_grace_task = self.hass.async_create_task(
+                                    self._resolve_pairing_after_grace(),
+                                    name="schellenberg-pairing-grace",
+                                )
+                            return
                         _LOGGER.info(
                             "Pairing candidate detected device_id=%s", device_id
                         )
+                        self._cancel_pairing_grace_task()
                         self._pairing_future.set_result(device_id)
                         # Don't send dispatcher signal here - let the
                         # caller handle persistence
@@ -1579,45 +1698,41 @@ class SchellenbergUsbApi:
         # their own replies, so they are neither retried nor "pending".
         is_transmit = command.startswith(CMD_TRANSMIT)
         async with self._transmit_lock:
-            self._transmit_busy = True
-            try:
-                if is_transmit:
-                    # Remember who asked so a later, asynchronous t1/t0/tE can
-                    # still be logged with the right source.
-                    self._last_transmit_source = source
-                    # Store command for potential retry on "stick busy"
-                    # error. A plain request must not get here: no t0
-                    # would ever clear it, and it would replace the
-                    # payload of a transmission that is still in flight.
-                    self._pending_retry_command = command
+            if is_transmit:
+                # Remember who asked so a later, asynchronous t1/t0/tE can
+                # still be logged with the right source.
+                self._last_transmit_source = source
+                # Store command for potential retry on "stick busy"
+                # error. A plain request must not get here: no t0
+                # would ever clear it, and it would replace the
+                # payload of a transmission that is still in flight.
+                self._pending_retry_command = command
 
-                full_command = f"{command}\r\n".encode("ascii")
-                _LOGGER.log(
-                    level,
-                    "Serial write attempt source=%s payload=%s",
+            full_command = f"{command}\r\n".encode("ascii")
+            _LOGGER.log(
+                level,
+                "Serial write attempt source=%s payload=%s",
+                source,
+                command,
+            )
+            try:
+                self._transport.write(full_command)
+            except (OSError, RuntimeError):
+                _LOGGER.exception(
+                    "Serial write failed source=%s payload=%s result=failed",
                     source,
                     command,
                 )
-                try:
-                    self._transport.write(full_command)
-                except (OSError, RuntimeError):
-                    _LOGGER.exception(
-                        "Serial write failed source=%s payload=%s result=failed",
-                        source,
-                        command,
-                    )
-                    if is_transmit:
-                        self._pending_retry_command = None
-                    return False
-                _LOGGER.log(
-                    level,
-                    "Serial write succeeded source=%s payload=%s result=written",
-                    source,
-                    command,
-                )
-                return True
-            finally:
-                self._transmit_busy = False
+                if is_transmit:
+                    self._pending_retry_command = None
+                return False
+            _LOGGER.log(
+                level,
+                "Serial write succeeded source=%s payload=%s result=written",
+                source,
+                command,
+            )
+            return True
 
     async def _wait_for_transmitter_idle(
         self,
@@ -1756,26 +1871,46 @@ class SchellenbergUsbApi:
         *,
         end_reason: str,
         exclude_device_ids: frozenset[StatusIdentity] = frozenset(),
+        known_elsewhere_device_ids: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         """Stop capture and return grouped candidates plus raw phase-labelled frames.
 
-        exclude_device_ids: forwarded as-is to summarize_status_discovery_
-        frames() - see its own docstring. Empty by default, so async_
-        discover_status_identities()'s own sole remaining call site
-        (config_flow.py's SchellenbergPairingSubentryFlow.async_step_
-        discover_status) is unaffected - that method's own signature has
-        no parameter to forward a real set through, and overwriting an
-        existing identity is Discover status's whole point anyway, so it
-        has no need to scope this. (SchellenbergGroupSubentryFlow no
-        longer calls this method at all - its own group identity is now
-        taught directly via pair_device_and_wait(), not captured by
-        listening; see that flow's own class docstring in config_flow.py
-        for why.) Only the calibration flow (options_flow_calibration.py's
-        _finish_calibration_capture()) currently passes a real set,
-        calling this method directly rather than through
-        async_discover_status_identities(), to keep a different,
-        already-paired blind's own ordinary movement during the capture
-        window from outscoring the blind actually being worked on.
+        exclude_device_ids, known_elsewhere_device_ids: forwarded as-is to
+        summarize_status_discovery_frames() - see its own docstring for
+        each. Both empty by default. exclude_device_ids stays empty for
+        async_discover_status_identities()'s own sole call site
+        (config_flow.py's SchellenbergPairingSubentryFlow.
+        async_step_discover_status): that method's own signature has no
+        parameter to forward it through, and overwriting an existing
+        identity with whatever the person just deliberately pressed -
+        including one already confirmed on a *different*, already-paired
+        blind - is Discover status's whole point, so it has no need to
+        exclude a foreign identity outright. known_elsewhere_device_ids,
+        however, is now also forwarded by that same call site (via its own
+        known_elsewhere_device_ids parameter): a shared remote's chatter
+        during this plain, unphased listening window has no
+        phase_confirmed_frame_count to lose on, so without this it could
+        freely outscore the blind's own, genuinely new motor on frame
+        count or sequence match alone and be saved as primary, demoting
+        the motor it was supposed to confirm instead - exactly backwards
+        from what the person doing this expects. Still only ever a
+        preference, never an exclusion: a device_id known elsewhere is
+        still accepted as primary when it is the only candidate this
+        capture ever saw, so deliberately pointing this blind at an
+        already-known remote remains possible when that is genuinely all
+        that answered. (SchellenbergGroupSubentryFlow no longer calls this
+        method at all - its own group identity is now taught directly via
+        pair_device_and_wait(), not captured by listening; see that flow's
+        own class docstring in config_flow.py for why.) The calibration
+        flow (options_flow_calibration.py's _finish_calibration_capture())
+        calls this method directly rather than through
+        async_discover_status_identities() and passes both real sets:
+        exclude_device_ids keeps a different, already-paired blind's own
+        ordinary movement during the capture window from outscoring the
+        blind actually being worked on; see summarize_status_discovery_
+        frames()'s own docstring for why exclude_device_ids's exact-tuple
+        matching cannot catch the known_elsewhere_device_ids case above on
+        its own.
         """
         frames = list(self._status_discovery_frames or [])
         started_at = self._status_discovery_started_at
@@ -1783,7 +1918,9 @@ class SchellenbergUsbApi:
         self._status_discovery_phase = "idle"
         self._status_discovery_started_at = None
         result = summarize_status_discovery_frames(
-            frames, exclude_device_ids=exclude_device_ids
+            frames,
+            exclude_device_ids=exclude_device_ids,
+            known_elsewhere_device_ids=known_elsewhere_device_ids,
         )
         result.update(
             {
@@ -1796,9 +1933,17 @@ class SchellenbergUsbApi:
         return result
 
     async def async_discover_status_identities(
-        self, *, capture_duration: float = STATUS_DISCOVERY_TIMEOUT
+        self,
+        *,
+        capture_duration: float = STATUS_DISCOVERY_TIMEOUT,
+        known_elsewhere_device_ids: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
-        """Capture and classify frames from one guided original-remote sequence."""
+        """Capture and classify frames from one guided original-remote sequence.
+
+        known_elsewhere_device_ids: forwarded as-is to
+        finish_status_frame_capture() - see its own docstring for why this
+        plain, unphased capture needs it too, not just calibration.
+        """
         if not self._is_connected:
             raise ConnectionError("USB stick is not connected")
         if capture_duration <= 0:
@@ -1814,7 +1959,10 @@ class SchellenbergUsbApi:
         except BaseException:
             self.finish_status_frame_capture(end_reason="cancelled")
             raise
-        result = self.finish_status_frame_capture(end_reason="capture_timeout_complete")
+        result = self.finish_status_frame_capture(
+            end_reason="capture_timeout_complete",
+            known_elsewhere_device_ids=known_elsewhere_device_ids,
+        )
 
         primary = result["primary"]
         _LOGGER.debug(
@@ -1870,6 +2018,53 @@ class SchellenbergUsbApi:
                 return payload
         return None
 
+    def _cancel_pairing_grace_task(self) -> None:
+        """Cancel and clear any in-flight weak-pairing-candidate grace wait.
+
+        Called whenever a stronger candidate preempts a pending weak one
+        (the "sl" handler, and the never-seen-device_id branch of the "ss"
+        handler, both above) and unconditionally from pair_device_and_wait()'s
+        own `finally` block, so a grace task never outlives the pairing
+        attempt it was counting down for. Safe to call when no grace task
+        is running - both fields are simply left at None in that case.
+        """
+        if self._pairing_grace_task is not None and not self._pairing_grace_task.done():
+            self._pairing_grace_task.cancel()
+        self._pairing_grace_task = None
+        self._pairing_weak_candidate_id = None
+
+    async def _resolve_pairing_after_grace(self) -> None:
+        """Accept the current weak pairing candidate once its grace window
+        has elapsed with nothing stronger having arrived.
+
+        Re-reads self._pairing_weak_candidate_id at wake-up time, rather
+        than capturing it as a local at creation time, so a *later* weak
+        candidate seen during the same grace window (see the "ss" handler
+        above) - not necessarily the one that originally started this
+        task - is the one actually accepted; _cancel_pairing_grace_task()
+        clears both together, so there is nothing left to resolve once
+        cancelled. Checks _pairing_future is still pending before
+        resolving, since a stronger candidate or an outright pairing
+        timeout/cancellation may have already settled it by the time this
+        wakes up.
+        """
+        try:
+            await asyncio.sleep(PAIRING_WEAK_CANDIDATE_GRACE_SECONDS)
+        except asyncio.CancelledError:
+            return
+        if (
+            self._pairing_future
+            and not self._pairing_future.done()
+            and self._pairing_weak_candidate_id is not None
+        ):
+            _LOGGER.info(
+                "Weak pairing candidate accepted device_id=%s after %ss "
+                "grace period with no stronger candidate",
+                self._pairing_weak_candidate_id,
+                PAIRING_WEAK_CANDIDATE_GRACE_SECONDS,
+            )
+            self._pairing_future.set_result(self._pairing_weak_candidate_id)
+
     async def pair_device_and_wait(
         self, device_enum: str | None = None
     ) -> tuple[str, str] | None:
@@ -1892,15 +2087,27 @@ class SchellenbergUsbApi:
         nature of what gets transmitted - is identical either way; only
         which enum gets taught differs.
 
-        Like an ordinary individual pairing, this has no way to confirm
-        *which* physical motor answered beyond the device actually
-        responding at all (the "sl" acknowledgement reports this stick's
-        own identity being learned, not the motor's - see get_device_id()/
-        hub_id's own docstring - so it cannot distinguish one physical
-        motor from another in listening/pairing mode at the same time).
-        The caller is responsible for making sure only the intended motor
-        is in program mode for each call, exactly as the first-time
-        pairing flow already requires and documents.
+        Like an ordinary individual pairing, a responding motor's own "sl"
+        acknowledgement does report that specific motor's own real
+        hardware identity (see hub_id's own docstring for why that is
+        never this stick's own identity instead - nothing this stick
+        transmits carries a device_id at all). That still is not enough
+        to confirm *which* physical motor the person intended to teach:
+        it only tells you which one actually happened to respond, and if
+        more than one motor is in listening/pairing mode at the same
+        time, any of them answering first looks identical to the intended
+        one answering - there is no way to tell them apart from their "sl"
+        response alone, since either is an equally real, equally valid
+        reply. The caller is responsible for making sure only the
+        intended motor is in program mode for each call, exactly as the
+        first-time pairing flow already requires and documents.
+
+        self._pairing_weak_candidate_id/_pairing_grace_task are reset to
+        None here, at the start of every fresh attempt, so a previous
+        attempt's weak candidate never leaks into this one's own
+        evaluation; _cancel_pairing_grace_task() clears both again in the
+        `finally` block below, for every exit path, so a grace task never
+        outlives the attempt it was counting down for.
         """
         # Reset unconditionally, before any early return below, so this
         # call's own outcome is never contaminated by a previous attempt's
@@ -1933,6 +2140,8 @@ class SchellenbergUsbApi:
         self._device_mode = "pairing"
         self._update_status()
         self._pairing_future = self.hass.loop.create_future()
+        self._pairing_weak_candidate_id = None
+        self._pairing_grace_task = None
 
         try:
             _LOGGER.debug("Entering pairing mode with command: sp")
@@ -2035,6 +2244,7 @@ class SchellenbergUsbApi:
             return (device_id, device_enum)
         finally:
             self._pairing_future = None
+            self._cancel_pairing_grace_task()
             # Await pairing shutdown so the stick is back in listening mode
             # (or a known "unknown" mode if "sp" itself failed) before this
             # function returns control to its caller, rather than leaving a
@@ -3348,8 +3558,29 @@ class SchellenbergUsbApi:
         command_enum: str,
         primary: bool,
     ) -> None:
-        """Register one normalized primary or secondary status identity."""
+        """Register one normalized primary or secondary status identity.
+
+        Raises (or clears) the "status_identity_collision" repair issue for
+        `identity` as a side effect. `register_entity()` calls this once per
+        entity, every time the hub is set up - a fresh call at startup/reload
+        for every entity, not an incremental update - so each call reflects
+        the *current* configuration, not just the one that first triggered a
+        collision. That means a call that finds no collision this time (the
+        `else` branch below) is exactly the signal that any previously raised
+        issue for this identity no longer applies and should be cleared, not
+        left to linger until someone remembers to dismiss it by hand. Before
+        this clearing was added, `ir.async_create_issue()` had no matching
+        `ir.async_delete_issue()` anywhere in the integration, so a collision
+        issue - once raised - stayed in Settings -> System -> Repairs
+        forever, even after the user fixed the conflicting identity in the
+        blind's options and the hub reloaded with the conflict gone; the
+        only thing that ever appeared to clear it was reloading the
+        integration or restarting Home Assistant, and even that didn't
+        actually delete the stale issue, it just coincided with the next
+        collision-free registration pass doing nothing to it either way.
+        """
         existing = self._registered_entity_keys.get(identity)
+        issue_id = f"status_identity_collision_{identity[0]}_{identity[1]}"
         if existing is not None and existing.entity_name != entity_name:
             _LOGGER.warning(
                 "Status identity %s/%s reassigned from entity=%s to entity=%s",
@@ -3363,7 +3594,7 @@ class SchellenbergUsbApi:
             ir.async_create_issue(
                 self.hass,
                 DOMAIN,
-                f"status_identity_collision_{identity[0]}_{identity[1]}",
+                issue_id,
                 is_fixable=False,
                 severity=ir.IssueSeverity.WARNING,
                 translation_key="status_identity_collision",
@@ -3373,6 +3604,16 @@ class SchellenbergUsbApi:
                     "new_entity": entity_name,
                 },
             )
+        else:
+            # No collision on this registration pass - either this identity
+            # has never been registered before, or it's the same entity
+            # re-registering (the ordinary case on every reload). Either
+            # way, clear any stale collision issue a *previous* setup may
+            # have raised for this exact identity: async_delete_issue() is
+            # documented as a no-op when no such issue exists, so this is
+            # safe to call unconditionally rather than only when we know
+            # one was actually raised before.
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
         self._registered_entity_keys[identity] = _StatusIdentityRegistration(
             entity_name=entity_name,
             command_device_id=command_device_id.upper(),
@@ -3643,7 +3884,6 @@ class SchellenbergUsbApi:
         self._pending_retry_command = None
         self._transmitter_active = False
         self._transmitter_idle.set()
-        self._transmit_busy = False
         self._busy_latched = False
         self._retry_count = 0
         if self._retry_task is not None and not self._retry_task.done():
@@ -3759,16 +3999,33 @@ class SchellenbergUsbApi:
         under - control_blind()'s own movement payload and
         pair_device_and_wait()'s own teach payload both carry only an
         enum, never a device_id (see control_blind()'s own comment above
-        its payload line for why), so every command this stick sends
-        necessarily goes out as "this ID + whichever enum". A freshly
-        paired blind's own command_device_id is this same value for
-        exactly that reason - it is this stick's identity being recorded,
-        not anything unique to the motor that answered - and the
-        group-cover teach flow (SchellenbergGroupSubentryFlow.async_step_
-        members() in config_flow.py) reads this property directly for the
-        same reason, rather than
-        trusting a per-motor "sl" acknowledgement to tell two different
-        motors apart.
+        its payload line for why), so every command this stick sends -
+        to any motor, in any pairing or move - necessarily goes out as
+        "this one fixed ID + whichever enum", never a different device_id
+        per motor. There is no way for this stick to transmit "as" any
+        other identity; "command_device_id" is never read when building
+        an outgoing payload.
+
+        A freshly-paired *individual* blind's own stored
+        CONF_COMMAND_DEVICE_ID is NOT this value, despite the name's
+        implication: _async_pair_device() (config_flow.py) persists
+        whichever device_id pair_device_and_wait() happened to detect as
+        the pairing candidate instead - the real motor's own hardware ID
+        if its "sl" response won the race, but potentially an already-
+        paired remote's own ID if a race like the one
+        PAIRING_WEAK_CANDIDATE_GRACE_SECONDS's own comment (const.py)
+        describes was lost. That stored value is pure receive-side
+        bookkeeping (used only to interpret which device's later status
+        frames belong to this blind), never anything this stick actually
+        transmitted, and it being wrong is exactly the failure mode that
+        constant's grace window exists to reduce.
+
+        The *group*-cover teach flow (SchellenbergGroupSubentryFlow.
+        async_step_members(), config_flow.py) is the one place that reads
+        this property directly instead of trusting any detected "sl"/"ss"
+        candidate at all - correctly, since every group member is taught
+        under this same hub_id, with no per-motor identity to tell two
+        answering motors apart in the first place.
         """
         return self._hub_id
 
@@ -3913,7 +4170,6 @@ class SchellenbergUsbApi:
         self._pending_retry_command = None
         self._transmitter_active = False
         self._transmitter_idle.set()
-        self._transmit_busy = False
         self._busy_latched = False
         self._retry_count = 0
         if self._retry_task is not None and not self._retry_task.done():

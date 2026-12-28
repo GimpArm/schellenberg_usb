@@ -202,7 +202,7 @@
         },
         "teach_motor": {
           "title": "Coupler un volet neuf et l'écraser avec les données de ce volet",
-          "description": "Appareil sélectionné : {selected_blind}\nIdentité de commande/transmission : {command_device_id}/{command_enum}\n\nAttention : les données moteur existantes seront écrasées après cette opération.\n\nFacultatif : Avant d'envoyer, sélectionnez le canal de l'appareil sur une télécommande d'origine déjà appairée, appuyez sur son bouton de programmation jusqu'à ce que la LED du canal clignote, puis appuyez sur Stop. Home Assistant envoie la commande d'apprentissage 60, attend l'accusé de réception ACK de la clé, envoie la commande de fin 40 sur la même valeur d'énumération et effectue ensuite un court test Haut/Stop sur l'appareil. Les accusés de réception ACK de la clé ne prouvent pas que l'appareil a appris le code d'apprentissage énumération 60 ou qu'il a bougé. Ne répétez pas la commande 60 en dehors de la séquence de programmation du moteur ; elle peut également modifier le sens de rotation.",
+          "description": "Appareil sélectionné : {selected_blind}\nIdentité de commande/transmission : {command_device_id}/{command_enum}\n\nAttention : les données moteur existantes seront écrasées après cette opération.\n\nFacultatif : Avant d'envoyer, sélectionnez le canal de l'appareil sur une télécommande d'origine déjà appairée, appuyez sur son bouton de programmation jusqu'à ce que la LED du canal clignote, puis appuyez sur le bouton Stop de la télécommande. Home Assistant envoie la commande d'apprentissage 60, attend l'accusé de réception ACK de la clé, envoie la commande de fin 40 sur la même valeur d'énumération et effectue ensuite un court test Haut/Stop sur l'appareil. Les accusés de réception ACK de la clé ne prouvent pas que l'appareil a appris le code d'apprentissage énumération 60 ou qu'il a bougé. Ne répétez pas la commande 60 en dehors de la séquence de programmation du moteur ; elle peut également modifier le sens de rotation.",
           "submit": "Envoyer la commande d'apprentissage à l'appareil et tester"
         },
         "send_raw_command": {
@@ -225,7 +225,7 @@
         "initial_state_required": "Veuillez indiquer si le volet est actuellement complètement ouvert ou complètement fermé avant de continuer.",
         "test_direction_required": "Veuillez indiquer quelle direction de mouvement du volet doit être testée avant de continuer.",
         "motor_moved_result_required": "Veuillez indiquer ce qui s'est passé pendant le test avant de continuer.",
-        "calibration_timeout": "Le minuteur de calibration a expiré. Le volet a mis plus de 2 minutes pour effectuer le mouvement. Veuillez vérifier l'appareil et réessayer.",
+        "calibration_timeout": "Le minuteur de calibration a expiré. Le volet a mis plus de 5 minutes pour effectuer le mouvement. Veuillez vérifier l'appareil et réessayer.",
         "calibration_start_timeout": "Délai d'attente dépassé en attendant que le volet commence à bouger. Veuillez vous assurer que l'appareil est correctement connecté et réessayer.",
         "unknown": "Une erreur inattendue s'est produite pendant la calibration. Veuillez réessayer.",
         "command_failed": "La commande série n'a pas pu être mise en file d'attente. Vérifiez la connexion USB et les journaux.",
@@ -355,7 +355,25 @@
   "services": {
     "test_command": {
       "name": "Commande de test de volet",
-      "description": "Envoie ouverture, fermeture ou arrêt à une énumération d'appareil sans créer de volet."
+      "description": "Envoie ouverture, fermeture ou arrêt à une énumération d'appareil sans créer de volet.",
+      "fields": {
+        "device_id": {
+          "name": "ID de l'appareil",
+          "description": "ID d'appareil à six caractères utilisé pour la journalisation et le diagnostic."
+        },
+        "enum": {
+          "name": "Énumération",
+          "description": "Énumération à deux caractères insérée dans la trame série sortante."
+        },
+        "command": {
+          "name": "Commande",
+          "description": "Action à envoyer à l'appareil."
+        },
+        "config_entry_id": {
+          "name": "ID de l'entrée de configuration",
+          "description": "Requis uniquement si plusieurs hubs Schellenberg USB sont chargés."
+        }
+      }
     }
   },
   "issues": {

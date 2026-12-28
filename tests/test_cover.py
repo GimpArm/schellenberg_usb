@@ -5217,6 +5217,39 @@ async def test_set_cover_position_equal_to_current_while_idle_is_a_noop(
     api.control_blind.assert_not_awaited()
 
 
+async def test_set_cover_position_zero_with_unknown_position_still_closes(
+    hass: HomeAssistant,
+) -> None:
+    """set_cover_position(0) on a cover whose position has never been
+    confirmed (None) must still send a close command.
+
+    Found in review: the None->0 default this method applies to
+    current_position, purely so the comparisons/logging below have a
+    number to work with, was also being read as "already at 0" once
+    compared against a requested target of 0 - the one target value that
+    coincides with that default - so this used to return as a silent
+    no-op without ever sending anything, unlike every other target value,
+    which was never affected since it could never equal the defaulted 0.
+    """
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=True)
+    cover = _build_cover(hass, api)
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    assert cover._attr_current_cover_position is None
+
+    await cover.async_set_cover_position(**{ATTR_POSITION: 0})
+
+    assert cover._target_position == 0
+    assert cover._attr_is_closing is True
+    api.control_blind_with_retry.assert_awaited_once_with(
+        cover._command_enum,
+        CMD_DOWN,
+        device_id=cover._command_device_id,
+        move_resends=cover._move_resends,
+        move_resend_delay=cover._move_resend_delay,
+    )
+
+
 # ---------------------------------------------------------------------------
 # _handle_manual_position_sync() / _handle_calibration_completed(): the two
 # other ways a position becomes authoritative without a live command -
@@ -6732,7 +6765,7 @@ async def test_will_remove_from_hass_cancels_this_devices_in_flight_move(
 # ---------------------------------------------------------------------------
 
 
-def _build_group_cover(api: Any) -> SchellenbergGroupCover:
+def _build_group_cover(hass: HomeAssistant, api: Any) -> SchellenbergGroupCover:
     cover = SchellenbergGroupCover(
         api=api,
         subentry_id="group123",
@@ -6740,6 +6773,7 @@ def _build_group_cover(api: Any) -> SchellenbergGroupCover:
         group_device_id="7953a7",
         group_enum="03",
     )
+    cover.hass = hass
     cover.async_write_ha_state = MagicMock()  # type: ignore[method-assign, misc]
     return cover
 
@@ -6749,7 +6783,7 @@ async def test_group_cover_open_sends_one_up_frame_via_control_blind(
 ) -> None:
     api = MagicMock()
     api.control_blind = AsyncMock(return_value=True)
-    cover = _build_group_cover(api)
+    cover = _build_group_cover(hass, api)
     assert cover._attr_is_closed is None
 
     await cover.async_open_cover()
@@ -6766,13 +6800,18 @@ async def test_group_cover_failed_write_never_claims_a_state_change(
 ) -> None:
     """A write that never reached the wire (control_blind() returning
     False - stick disconnected, pairing active, ...) must not optimistically
-    report "closed" for a close that never actually happened.
+    report "closed" for a close that never actually happened - and, found
+    in review, must actually surface the failure to whoever called the
+    service instead of silently doing nothing, matching every other cover
+    in this integration's own open/close/stop failure handling.
     """
     api = MagicMock()
     api.control_blind = AsyncMock(return_value=False)
-    cover = _build_group_cover(api)
+    api.transmit_block_reason = None
+    cover = _build_group_cover(hass, api)
 
-    await cover.async_close_cover()
+    with pytest.raises(HomeAssistantError):
+        await cover.async_close_cover()
 
     assert cover._attr_is_closed is None
 
@@ -6803,7 +6842,7 @@ async def test_group_cover_never_touches_a_member_blinds_own_tracked_position(
         device_name="Küchenrolladen 2",
     )
     member._attr_current_cover_position = 42
-    group_cover = _build_group_cover(connected_api)
+    group_cover = _build_group_cover(hass, connected_api)
 
     await group_cover.async_close_cover()
 

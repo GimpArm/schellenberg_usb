@@ -248,6 +248,51 @@ async def test_group_flow_creates_subentry_on_success(
     assert group_subentry.title == "Küche"
 
 
+async def test_group_flow_avoids_a_channel_a_legacy_capture_blind_reduces_to(
+    hass: HomeAssistant,
+    connected_api: SchellenbergUsbApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """**Fixed:** _existing_blind_enums() used to exclude any blind whose
+    own stored command device_id differed from this hub's own api.hub_id
+    (an older, legacy-capture-paired blind, device_id="FFAAFF" here) from
+    the pool reserve_group_enum() checks for a collision - on the now-
+    confirmed-false theory that such a blind could never collide with
+    anything this hub's own group cover transmits, since every blind's
+    real on-air sender is this stick's own fixed hub_id regardless of its
+    stored device_id. A freshly reserved group channel ("01", the lowest
+    free value) would therefore have been handed out even though this
+    legacy blind's own enum ("21") reduces to exactly that value
+    (enum_reduces_to_group_enum()'s high-nibble-cleared rule) - a real
+    collision risk. Now that blind's enum must be counted, so "01" is
+    skipped in favor of the next free value, "02".
+    """
+    entry = _build_hub_entry(hass, connected_api)
+    # Not selected as a member - only present so its own enum must still
+    # be counted against the reservation.
+    _add_blind(
+        hass, entry, device_id="FFAAFF", device_enum="21", title="Altes Rolladen"
+    )
+    blind_a = _add_blind(
+        hass, entry, device_id="7953A7", device_enum="33", title="Küchenrolladen 2"
+    )
+    blind_b = _add_blind(
+        hass, entry, device_id="7953A7", device_enum="53", title="Küchenrolladen 3"
+    )
+    mock = _mock_teach_success(monkeypatch, connected_api)
+
+    result = await _start_create(hass, entry, name="Küche")
+    result = await _submit_members_and_teach_all(
+        hass,
+        result["flow_id"],
+        [blind_a.subentry_id, blind_b.subentry_id],
+        mock=mock,
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_GROUP_ENUM] == "02"
+
+
 async def test_group_flow_members_step_tolerates_a_stale_member_id(
     hass: HomeAssistant,
     connected_api: SchellenbergUsbApi,

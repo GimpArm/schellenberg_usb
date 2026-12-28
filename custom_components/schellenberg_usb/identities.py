@@ -317,8 +317,9 @@ _CLOSING_LEG_PHASES = frozenset({"closing", "closing_endstop"})
 
 #: The exact order "Discover status from original remote" instructs the
 #: person to press on their *existing* remote (strings.json's
-#: discover_status description: "press OPEN, STOP, CLOSE, STOP"), reduced
-#: to first-seen distinct commands: "01" (open) before "00" (the first
+#: discover_status description: "Press UP, STOP, DOWN, STOP" - **Fixed:**
+#: this comment used to misquote it as "press OPEN, STOP, CLOSE, STOP"),
+#: reduced to first-seen distinct commands: "01" (open) before "00" (the first
 #: stop) before "02" (close). Unlike _PHASE_CONFIRMING_COMMANDS above,
 #: nothing commands the blind during this capture - api.py labels every
 #: frame the same constant "remote_discovery" phase throughout (there is no
@@ -357,8 +358,29 @@ def summarize_status_discovery_frames(
     frames: Iterable[Mapping[str, Any]],
     *,
     exclude_device_ids: frozenset[StatusIdentity] = frozenset(),
+    known_elsewhere_device_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Group one bounded remote-capture window and choose its tracking stream.
+
+    known_elsewhere_device_ids: bare device_ids (not full identities) that
+    already have a confirmed command/status/secondary registration on some
+    *other* blind, under *any* enum - e.g. a multi-channel remote already
+    controlling other blinds on this hub. A device_id in this set is never
+    chosen as primary while at least one candidate outside it exists, even
+    when the in-set candidate's phase_confirmed_frame_count or any other
+    score below is higher: a remote held down for a calibration leg's
+    duration retransmits far more frames (for RF reliability) than a motor
+    ever echoes per phase transition, including on a not-yet-used channel
+    that this exact (device_id, enum) tuple check in exclude_device_ids
+    cannot catch (that set is deliberately scoped to the *same* already-
+    registered enum - see exclude_device_ids's own comment right below -
+    so a shared remote teaching a *new* channel onto this blind is, by
+    design, never in it). Left out of the in-set candidate's own
+    eligibility for *secondary* status, or for the final choice between
+    multiple out-of-set candidates - both still decided exactly as before,
+    by the scoring below. Empty by default, so a brand-new hub with
+    nothing yet to compare against (every device_id is, by definition,
+    not "known elsewhere") falls through to that same unchanged scoring.
 
     exclude_device_ids: (device_id, enum) identities positively confirmed
     to belong to some *other*, already-paired blind on this hub (see
@@ -438,7 +460,7 @@ def summarize_status_discovery_frames(
     phase check above, so every candidate ties at zero on it and the
     comparison falls through to _remote_discovery_sequence_match_length
     instead: that flow's own on-screen instructions name a specific press
-    order ("OPEN, STOP, CLOSE, STOP"), the same kind of ground-truth signal
+    order ("Press UP, STOP, DOWN, STOP"), the same kind of ground-truth signal
     the phase check relies on for calibration, just sourced from button
     presses instead of a commanded direction. Frames from *neither* flow
     (e.g. identities normalized from plain historical/manual data with no
@@ -519,9 +541,29 @@ def summarize_status_discovery_frames(
         if (group["device_id"], group["enum"]) not in exclude_device_ids
         and recognized.intersection(group["commands"])
     ]
+    # Among those candidates, one whose device_id is already known to
+    # belong to some other, already-registered blind (known_elsewhere_
+    # device_ids - typically a multi-channel remote, on a channel/enum
+    # this blind itself just taught onto it) is only a fallback choice for
+    # primary: it is preferred over nothing, but never over a candidate
+    # that is not already known elsewhere - that candidate is this
+    # blind's own, genuinely new motor by elimination, and raw frame
+    # counts must not be allowed to override that (see this function's
+    # own docstring and the comment just above for why a held remote's
+    # frame count alone is not trustworthy evidence). Falls through to
+    # the full `candidates` list whenever that preference would leave
+    # nothing to choose from - e.g. the first blind ever paired on a
+    # fresh hub, where every device_id is equally "not known elsewhere"
+    # and this filter is a no-op either way.
+    preferred_candidates = [
+        group
+        for group in candidates
+        if group["device_id"] not in known_elsewhere_device_ids
+    ]
+    primary_candidates = preferred_candidates if preferred_candidates else candidates
     primary = (
         max(
-            candidates,
+            primary_candidates,
             key=lambda group: (
                 group["phase_confirmed_frame_count"],
                 group["remote_discovery_sequence_match_length"],
@@ -529,7 +571,7 @@ def summarize_status_discovery_frames(
                 group["recognized_frame_count"],
             ),
         )
-        if candidates
+        if primary_candidates
         else None
     )
 

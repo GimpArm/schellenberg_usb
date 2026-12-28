@@ -514,6 +514,33 @@ VERIFY_TIMEOUT = 5  # seconds to wait for verification response
 # Pairing constants
 PAIRING_TIMEOUT = 120  # seconds to wait for pairing response
 PAIRING_DEVICE_ENUM_START = 0x10  # Start from 0x10 for new devices
+# How long api.py's pairing-candidate handler waits, once it has seen a
+# "weak" candidate, before accepting that candidate instead of continuing
+# to wait for a stronger one.
+#
+# A pairing candidate is "weak" when its device_id is already known under
+# a *different* enum (an already-paired remote or motor) - e.g. a
+# CMD_PAIR/CMD_ALLOW_PAIRING frame on a not-yet-used channel of a remote
+# that already controls other blinds. That pattern is genuinely ambiguous:
+# it is exactly what the documented "teach onto an already-paired remote's
+# channel" pairing technique produces (see config_flow.py's
+# async_step_user() docstring) when the person deliberately programs a new
+# channel on an existing remote - but it is equally what that same
+# remote's own everyday, unrelated use (or incidental RF chatter near the
+# end of its own program-mode cycle) produces while someone is pairing a
+# *different*, brand-new motor directly. A device_id never seen under any
+# enum before - or the motor's own "sl" list response, handled
+# unconditionally - carries no such ambiguity and is still accepted the
+# instant it arrives; only a weak candidate is held back.
+#
+# Found via a real pairing session where an existing, already-paired
+# remote's own CMD_ALLOW_PAIRING (0x40) frame was accepted as the pairing
+# candidate the instant pairing mode went live - the actual new motor's
+# own "sl" response never arrived during that window at all, having
+# already finished its brief announcement burst nearly 30 seconds before
+# the pairing dialog was even submitted. See the "ss" frame handler in
+# api.py's _handle_message() for where this grace window is applied.
+PAIRING_WEAK_CANDIDATE_GRACE_SECONDS = 4
 STATUS_DISCOVERY_TIMEOUT = 45  # seconds to capture original-remote frames
 # A group's shared channel is now taught directly to each member motor by
 # this stick (SchellenbergGroupSubentryFlow.async_step_teach(),
@@ -564,12 +591,23 @@ CALIBRATION_TIMEOUT = 300
 # refused with no way to tell a genuinely still-running capture apart from
 # a permanently abandoned one. A capture past this age is assumed abandoned
 # and is reclaimed instead of refused - see start_status_frame_capture()'s
-# own comment in api.py. Deliberately its own constant, not
-# CALIBRATION_TIMEOUT above: that one bounds a single movement/stop wait
-# *within* an active capture, this one bounds how long a capture can sit
-# unclaimed-but-open before it is treated as dead - two different
-# questions that happen to share a number here.
-STATUS_FRAME_CAPTURE_STALE_TIMEOUT_SECONDS = 120
+# own comment in api.py.
+#
+# **Fixed:** this used to be its own, much smaller constant (120s), on the
+# theory that it answers a different question from CALIBRATION_TIMEOUT
+# above (how long a capture can sit unclaimed-but-open, not how long a
+# single movement/stop wait within it may take). That theory missed that a
+# single calibration leg awaits movement-start and then stop sequentially,
+# each up to CALIBRATION_TIMEOUT on its own - so a genuinely still-running,
+# not at all abandoned leg can legitimately keep this same capture open for
+# close to 2 * CALIBRATION_TIMEOUT before its own _finish_calibration_
+# capture() ever runs. With the old 120s value, a second flow's claim
+# attempt could reclaim - and silently corrupt - a first flow's capture
+# that was simply waiting on the person to operate the blind, well before
+# it could honestly be called abandoned. Derived from CALIBRATION_TIMEOUT
+# with a safety margin instead of a bare literal so the two can never
+# drift back out of sync like this again.
+STATUS_FRAME_CAPTURE_STALE_TIMEOUT_SECONDS = 2 * CALIBRATION_TIMEOUT + 60
 # Fallback travel time (seconds) used whenever a blind has no calibrated/manual
 # open or close time yet. Shared by cover.py (runtime default) and
 # config_flow.py (form defaults shown before a blind has been calibrated) so

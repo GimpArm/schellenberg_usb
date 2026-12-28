@@ -342,6 +342,58 @@ def _foreign_capture_device_ids(
     return frozenset(foreign_identities)
 
 
+def _foreign_capture_known_device_ids(
+    entry: Any, *, exclude_subentry_id: str | None = None
+) -> frozenset[str]:
+    """Collect every *other* blind's own confirmed device_ids, enum dropped.
+
+    A bare-device_id sibling of _foreign_capture_device_ids() above, for
+    identities.py's summarize_status_discovery_frames() own known_
+    elsewhere_device_ids parameter (threaded through options_flow_
+    calibration.py's _finish_calibration_capture() and api.py's
+    finish_status_frame_capture()) - see that parameter's own docstring
+    for why calibration's primary-status choice needs device_id-only
+    matching, unlike _foreign_capture_device_ids()'s own full-identity
+    exclusion just above: a multi-channel remote already controlling
+    other blinds is still recognizably "that same remote" on a channel/
+    enum it has never used before - the very channel this blind's own
+    calibration may now be capturing it on - even though that exact
+    (device_id, enum) tuple is, by design, not in
+    _foreign_capture_device_ids()'s own result.
+
+    exclude_subentry_id matters here for exactly the reason it does in
+    _foreign_capture_device_ids(): without it, a blind's own already-
+    persisted command identity (e.g. its motor's command device_id, set
+    during pairing before calibration ever ran) would make that same
+    device_id look "known elsewhere" to its own calibration run and rule
+    its own motor out as primary - the opposite of this parameter's
+    purpose. Only an *other* blind subentry's device_ids ever count.
+    """
+    known_device_ids: set[str] = set()
+    for other_subentry in entry.subentries.values():
+        if other_subentry.subentry_id == exclude_subentry_id:
+            continue
+        if other_subentry.subentry_type != SUBENTRY_TYPE_BLIND:
+            continue
+        data = other_subentry.data
+        command_identity = normalize_status_identity(
+            data.get(CONF_COMMAND_DEVICE_ID) or data.get(CONF_DEVICE_ID, ""),
+            data.get(CONF_COMMAND_ENUM) or data.get(CONF_DEVICE_ENUM, ""),
+        )
+        if command_identity is not None:
+            known_device_ids.add(command_identity[0])
+        status_identity = normalize_status_identity(
+            data.get(CONF_STATUS_DEVICE_ID, ""), data.get(CONF_STATUS_ENUM, "")
+        )
+        if status_identity is not None:
+            known_device_ids.add(status_identity[0])
+        for identity in normalize_status_identities(
+            data.get(CONF_SECONDARY_STATUS_IDENTITIES)
+        ):
+            known_device_ids.add(identity[0])
+    return frozenset(known_device_ids)
+
+
 class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
     """Flow for adding new blind devices as subentries."""
 
@@ -489,6 +541,23 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         either a motor-test confirmation ("test_motor") or typing in travel
         times directly ("manual_times") - see that step's own docstring for
         why both exist.
+
+        The two techniques are no longer treated as equally immediate,
+        though: a frame produced by "teaching onto an already-paired
+        remote's channel" shares its device_id with that remote's other,
+        already-registered channels, which is indistinguishable at the
+        protocol level from that same remote's own unrelated, everyday
+        chatter happening to arrive while a *different* motor is being
+        paired directly. api.py's pair_device_and_wait() now gives a
+        genuinely new device_id (or the motor's own "sl" response) a short
+        head start (PAIRING_WEAK_CANDIDATE_GRACE_SECONDS, in const.py) to
+        preempt such a same-remote-different-channel frame before
+        accepting it - see that constant's own comment, and the "ss" frame
+        handler in api.py's _handle_message(), for the full reasoning. In
+        practice this step still "just works" for both techniques; the
+        grace window only delays, never prevents, a channel-based pairing
+        from completing, and only when something else briefly looked like
+        a stronger candidate.
         """
         self._pairing_workflow = "pairing"
         return await self._async_pair_device("user", user_input)
@@ -1203,6 +1272,14 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
                 "foreign_capture_device_ids": _foreign_capture_device_ids(
                     self._get_entry()
                 ),
+                # Bare device_ids of every other already-paired blind, so
+                # calibration never picks an already-known remote's not-
+                # yet-used channel as this motor's primary status identity
+                # (see _foreign_capture_known_device_ids()'s own
+                # docstring).
+                "known_elsewhere_device_ids": _foreign_capture_known_device_ids(
+                    self._get_entry()
+                ),
             }
         )
         handler.enable_subentry_creation(
@@ -1899,7 +1976,15 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
     async def async_step_discover_status(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
-        """Guide an original-remote sequence and capture all received identities."""
+        """Guide an original-remote sequence and capture all received identities.
+
+        Passes known_elsewhere_device_ids the same way calibration already
+        does (_foreign_capture_known_device_ids()), so a shared remote
+        pressed during this listening window is preferred as secondary,
+        not primary, whenever this blind's own, genuinely new motor also
+        answered - see finish_status_frame_capture()'s own docstring
+        (api.py) for why this plain capture needs that preference too.
+        """
         if not self._pending_device_id:
             self._prepare_existing_status_discovery()
         unknown_label = _runtime_translation_text(self.hass, "unknown_label")
@@ -1919,8 +2004,23 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
             )
 
         api = self._get_entry().runtime_data
+        # Only an already-reconfirmed *existing* blind (Developer Tools/
+        # reconfigure entry point, self._status_discovery_updates_existing)
+        # has a subentry of its own to exclude - a brand-new pairing has
+        # none yet, matching _async_pair_device()'s own
+        # _foreign_capture_known_device_ids() call above.
+        known_elsewhere_device_ids = _foreign_capture_known_device_ids(
+            self._get_entry(),
+            exclude_subentry_id=(
+                self._get_reconfigure_subentry().subentry_id
+                if self._status_discovery_updates_existing
+                else None
+            ),
+        )
         try:
-            result = await api.async_discover_status_identities()
+            result = await api.async_discover_status_identities(
+                known_elsewhere_device_ids=known_elsewhere_device_ids
+            )
         except ConnectionError:
             return self.async_show_form(
                 step_id="discover_status",
@@ -2643,26 +2743,33 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
             if stop_resend_delay < 0:
                 errors[CONF_STOP_RESEND_DELAY] = "invalid_resend_delay"
 
-            # Compares the full (device_id, enum) command identity, not
-            # command_device_id alone - a multi-channel remote's single
-            # sender ID legitimately identifies more than one blind (see
-            # _registered_devices's own comment in api.py's __init__), so
-            # command_device_id alone would falsely block saving this edit
-            # against another cover that merely shares the same sender ID
-            # on a different channel. Found in review.
+            # **Fixed:** this used to compare the full (device_id, enum)
+            # command identity, not command_enum alone - on the theory
+            # that a multi-channel remote's single sender ID legitimately
+            # identifies more than one blind, so command_device_id alone
+            # would falsely block saving this edit against another cover
+            # that merely shares the same sender ID on a different
+            # channel. That reasoning conflates the receive side with the
+            # transmit side: control_blind() never puts any device_id in
+            # the outgoing frame at all (see that method's own comment in
+            # api.py) - this stick always transmits as its own fixed
+            # hub_id, with only the enum distinguishing one blind's
+            # command from another's. So a stored command_device_id that
+            # merely differs (a stale legacy-capture value, or a typo
+            # here) can never change what actually goes out on the wire,
+            # and comparing it let two blinds end up sharing one
+            # command_enum - and so one physical RF command - with no
+            # warning. Only command_enum is compared now, matching
+            # initialize_next_device_enum()'s own hub-wide (not
+            # per-device_id) enum namespace and round 1's identical fix to
+            # _existing_blind_enums()/reserve_group_enum().
             if any(
                 candidate.subentry_id != subentry.subentry_id
-                and (
-                    str(
-                        candidate.data.get(CONF_COMMAND_DEVICE_ID)
-                        or candidate.data.get(CONF_DEVICE_ID, "")
-                    ).upper(),
-                    str(
-                        candidate.data.get(CONF_COMMAND_ENUM)
-                        or candidate.data.get(CONF_DEVICE_ENUM, "")
-                    ).upper(),
-                )
-                == (command_device_id, command_enum)
+                and str(
+                    candidate.data.get(CONF_COMMAND_ENUM)
+                    or candidate.data.get(CONF_DEVICE_ENUM, "")
+                ).upper()
+                == command_enum
                 for candidate in entry.subentries.values()
             ):
                 errors[CONF_DEVICE_ID] = "already_configured"
@@ -2926,6 +3033,14 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
                 "foreign_capture_device_ids": _foreign_capture_device_ids(
                     self._get_entry(), exclude_subentry_id=subentry.subentry_id
                 ),
+                # Same exclude_subentry_id reasoning as just above, for the
+                # bare-device_id set instead - this blind's own already-
+                # confirmed motor device_id must not count against itself
+                # on recalibration (see _foreign_capture_known_device_ids()'s
+                # own docstring).
+                "known_elsewhere_device_ids": _foreign_capture_known_device_ids(
+                    self._get_entry(), exclude_subentry_id=subentry.subentry_id
+                ),
                 # Full command identity for _notify_calibration_completed()
                 # to hand off to cover.py's _handle_calibration_completed() -
                 # stable_id alone is not enough here: a subentry paired
@@ -3051,16 +3166,21 @@ class SchellenbergGroupSubentryFlow(ConfigSubentryFlow):
     async_discover_status_identities()), on the premise that a member
     blind's own saved command identity could later be matched against it,
     and that control_blind() could transmit under that captured identity.
-    Neither holds for a real, stick-paired motor: a blind's own command
-    identity is this stick's own fixed hub_id (api.py's hub_id property),
-    the same value for every blind on this hub, never a real remote's own
-    address - and control_blind()'s wire payload carries only an enum,
-    never a device_id, so this stick can never transmit *as* a captured
-    remote either way (see hub_id's own docstring in api.py for both
-    points together). A captured real-remote identity could therefore
-    never actually be matched against a member's own identity in any
-    meaningful way, nor could the group cover ever actually address real
-    hardware taught only to that captured identity.
+    Neither holds for a real, stick-paired motor: whatever this stick
+    actually transmits a blind's commands as is always this stick's own
+    fixed hub_id (api.py's hub_id property) plus an enum, the same sender
+    identity for every blind on this hub regardless of what that blind's
+    own persisted command_device_id happens to say - an individually-
+    paired blind's command_device_id can be a real remote's own address
+    (see hub_id's own docstring in api.py for why that field is pure
+    receive-side bookkeeping, never anything this stick transmits), but
+    that stored value is never read when building an outgoing payload,
+    which carries only an enum, never a device_id - so this stick can
+    never transmit *as* a captured remote either way. A captured
+    real-remote identity could therefore never actually be matched
+    against a member's own identity in any meaningful way, nor could the
+    group cover ever actually address real hardware taught only to that
+    captured identity.
 
     This flow now TEACHES a freshly reserved shared channel directly to
     each member's own motor instead - the exact same teach_60/finish_40
@@ -3204,54 +3324,33 @@ class SchellenbergGroupSubentryFlow(ConfigSubentryFlow):
         ]
 
     def _existing_blind_enums(self) -> list[str]:
-        """Return the command enum of every blind subentry on this hub
-        whose own command device_id equals this hub's own api.hub_id.
+        """Return the command enum of every blind subentry on this hub.
 
         Fed into identities.reserve_group_enum() so a freshly reserved
         group channel is never a value some already-individually-paired
         blind's own enum reduces to (see that function's own docstring
         for why this matters even though the two ranges never overlap
-        exactly). The reduction rule only has anything to do with two
-        identities sharing the same sender - a blind whose own command
-        device_id is something other than this hub's own hub_id (paired
-        through a different stick, or, for an older installation, via
-        the superseded capture-based flow against a real remote's own
-        address) can never collide with anything this hub's own group
-        cover transmits, whatever its own enum happens to be, so it is
-        excluded here rather than needlessly shrinking the pool of
-        available group channels.
+        exactly).
 
-        That "can never collide" premise is now suspected false, not
-        merely unverified: api.py's control_blind() always transmits
-        under this stick's own fixed hub_id regardless of any blind's own
-        stored device_id (see that method's own code comment), and this
-        project's own real installation controls its legacy-capture
-        blinds - the exact kind excluded here - day-to-day through that
-        same sender-agnostic path. If a motor's receiver never checks
-        sender identity at all, only the enum, then a blind excluded here
-        could still collide with a freshly reserved group channel the
-        same as any other blind would. Left unfixed for now (see
-        CHANGELOG.md's v1.12.0 entry on the 0x00 group-enum fix for the
-        full reasoning) since no real installation's actual failure has
-        ever been traced to this gap specifically - only identities.
-        reserve_group_enum()'s own separate, now-fixed 0x00 bug has been.
-        Still used as-is below; fixing this exclusion, if it does turn
-        out to be wrong, is its own separate, not-yet-undertaken change.
+        **Fixed:** this used to exclude any blind whose own stored
+        command device_id differed from this hub's own api.hub_id, on
+        the theory that such a blind - paired through a different
+        stick, or via the superseded capture-based flow against a real
+        remote's own address - could never collide with anything this
+        hub's own group cover transmits. That theory is false: every
+        blind's real on-air sender is this stick's own fixed hub_id
+        regardless of its stored device_id (control_blind() always
+        transmits as hub_id - the same hard protocol fact that motivated
+        the docstring/comment audit elsewhere in this release), so a
+        legacy-capture blind excluded here could still really collide on
+        the wire with a freshly reserved group channel. Every blind
+        subentry is therefore included now, unconditionally.
 
-        Falls back to the legacy CONF_DEVICE_ID/CONF_DEVICE_ENUM keys,
-        matching every other reader of a blind subentry's command
-        identity in this file (e.g. _member_options()'s sibling helpers
-        above).
+        Falls back to the legacy CONF_DEVICE_ENUM key, matching every
+        other reader of a blind subentry's command identity in this file
+        (e.g. _member_options()'s sibling helpers above).
         """
         entry = self._get_entry()
-        api = entry.runtime_data
-        if api.hub_id is None:
-            # Nothing can meaningfully "share this hub's sender" when the
-            # hub's own id isn't even known yet - async_step_members()
-            # always checks this before it ever calls here, but returning
-            # an empty list rather than matching every blind missing its
-            # own device_id keeps this method correct on its own too.
-            return []
         return [
             str(
                 subentry.data.get(CONF_COMMAND_ENUM)
@@ -3259,11 +3358,6 @@ class SchellenbergGroupSubentryFlow(ConfigSubentryFlow):
             )
             for subentry in entry.subentries.values()
             if subentry.subentry_type == SUBENTRY_TYPE_BLIND
-            and str(
-                subentry.data.get(CONF_COMMAND_DEVICE_ID)
-                or subentry.data.get(CONF_DEVICE_ID, "")
-            )
-            == api.hub_id
         ]
 
     async def async_step_user(

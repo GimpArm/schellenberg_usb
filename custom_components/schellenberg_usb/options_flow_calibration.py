@@ -286,8 +286,23 @@ class CalibrationFlowHandler:
         foreign_identities: frozenset[StatusIdentity] = (
             self._selected_device or {}
         ).get("foreign_capture_device_ids") or frozenset()
+        # Bare device_ids (not full identities) already registered to some
+        # *other* blind under any enum - e.g. a multi-channel remote. Lets
+        # summarize_status_discovery_frames() (via finish_status_frame_
+        # capture() below) refuse to pick that remote as this blind's own
+        # primary status identity just because it retransmitted more
+        # frames during the capture window than this blind's actual motor
+        # did - see that function's own docstring for why foreign_
+        # identities above, matched on the full (device_id, enum) tuple,
+        # cannot catch this on its own: teaching a new channel onto an
+        # already-paired remote is deliberately still a *new* tuple.
+        known_elsewhere_device_ids: frozenset[str] = (self._selected_device or {}).get(
+            "known_elsewhere_device_ids"
+        ) or frozenset()
         self._calibration_discovery_result = api.finish_status_frame_capture(
-            end_reason=end_reason, exclude_device_ids=foreign_identities
+            end_reason=end_reason,
+            exclude_device_ids=foreign_identities,
+            known_elsewhere_device_ids=known_elsewhere_device_ids,
         )
         self._capture_active = False
         self._capture_api = None

@@ -56,7 +56,12 @@ def test_connection_sensor_reflects_disconnected_state(hass: HomeAssistant) -> N
 
     assert sensor.native_value == "disconnected"
     assert sensor.icon == "mdi:usb-off"
-    assert sensor.available is False
+    # Unlike every other sensor in this module, this one must stay
+    # available while disconnected too - its own "disconnected" value
+    # would otherwise never be shown at all, hidden behind the generic
+    # "Unavailable" Home Assistant renders for an unavailable entity
+    # regardless of native_value. Found in review.
+    assert sensor.available is True
 
 
 def test_version_sensor_reports_the_apis_device_version(hass: HomeAssistant) -> None:

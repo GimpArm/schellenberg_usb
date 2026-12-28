@@ -202,7 +202,7 @@
         },
         "teach_motor": {
           "title": "Einen neuen Rollladen anlernen, um ihn mit diesem Rollladen zu überschreiben",
-          "description": "Ausgewähltes Gerät: {selected_blind}\nBefehls-/Sendeidentität: {command_device_id}/{command_enum}\n\nAchtung: Die bestehenden Motordaten werden nach diesem Vorgang überschrieben.\n\nOptional: Wählen Sie vor dem Senden den Kanal des Geräts an einer bereits gekoppelten Original-Fernbedienung aus, drücken Sie deren Programmiertaste, bis die Kanal-LED blinkt, und drücken Sie anschließend Stopp. Home Assistant sendet den Anlernbefehl 60, wartet auf die ACK-Bestätigung des Sticks, sendet den Abschlussbefehl 40 auf demselben Enum-Wert und führt anschließend einen kurzen Auf/Stopp-Test an dem Gerät durch. Die ACK-Bestätigungen des Sticks belegen nicht, dass das Gerät den Anlerncode Enum 60 gelernt hat oder sich bewegt hat. Wiederholen Sie Befehl 60 nicht außerhalb der Motorprogrammiersequenz; er kann auch die Drehrichtung ändern.",
+          "description": "Ausgewähltes Gerät: {selected_blind}\nBefehls-/Sendeidentität: {command_device_id}/{command_enum}\n\nAchtung: Die bestehenden Motordaten werden nach diesem Vorgang überschrieben.\n\nOptional: Wählen Sie vor dem Senden den Kanal des Geräts an einer bereits gekoppelten Original-Fernbedienung aus, drücken Sie deren Programmiertaste, bis die Kanal-LED blinkt, und drücken Sie anschließend auf die Stopptaste auf der Fernbedienung. Home Assistant sendet den Anlernbefehl 60, wartet auf die ACK-Bestätigung des Sticks, sendet den Abschlussbefehl 40 auf demselben Enum-Wert und führt anschließend einen kurzen Auf/Stopp-Test an dem Gerät durch. Die ACK-Bestätigungen des Sticks belegen nicht, dass das Gerät den Anlerncode Enum 60 gelernt hat oder sich bewegt hat. Wiederholen Sie Befehl 60 nicht außerhalb der Motorprogrammiersequenz; er kann auch die Drehrichtung ändern.",
           "submit": "Anlernbefehl an das Gerät senden und testen"
         },
         "send_raw_command": {
@@ -225,7 +225,7 @@
         "initial_state_required": "Bitte wählen Sie aus, ob der Rollladen aktuell vollständig geöffnet oder vollständig geschlossen ist, bevor Sie fortfahren.",
         "test_direction_required": "Bitte wählen Sie aus, welche Rollladenfahrtrichtung getestet werden soll, bevor Sie fortfahren.",
         "motor_moved_result_required": "Bitte wählen Sie aus, was beim Testlauf passiert ist, bevor Sie fortfahren.",
-        "calibration_timeout": "Der Kalibrierungstimer ist abgelaufen. Der Rollladen hat mehr als 2 Minuten für die Bewegung benötigt. Bitte überprüfen Sie das Gerät und versuchen Sie es erneut.",
+        "calibration_timeout": "Der Kalibrierungstimer ist abgelaufen. Der Rollladen hat mehr als 5 Minuten für die Bewegung benötigt. Bitte überprüfen Sie das Gerät und versuchen Sie es erneut.",
         "calibration_start_timeout": "Zeitüberschreitung beim Warten auf die Bewegung des Rollladens. Bitte stellen Sie sicher, dass das Gerät ordnungsgemäß angeschlossen ist, und versuchen Sie es erneut.",
         "unknown": "Ein unerwarteter Fehler ist während der Kalibrierung aufgetreten. Bitte versuchen Sie es erneut.",
         "command_failed": "Der serielle Befehl konnte nicht eingereiht werden. Prüfen Sie die USB-Verbindung und die Protokolle.",
@@ -355,7 +355,25 @@
   "services": {
     "test_command": {
       "name": "Rollladen-Testbefehl",
-      "description": "Sendet Auf, Zu oder Stopp an eine Geräte-Enum, ohne einen Rollladen anzulegen."
+      "description": "Sendet Auf, Zu oder Stopp an eine Geräte-Enum, ohne einen Rollladen anzulegen.",
+      "fields": {
+        "device_id": {
+          "name": "Geräte-ID",
+          "description": "Sechsstellige Geräte-ID für Protokollierung und Diagnose."
+        },
+        "enum": {
+          "name": "Enum",
+          "description": "Zweistelliger Enum-Wert, der in das ausgehende serielle Paket eingefügt wird."
+        },
+        "command": {
+          "name": "Befehl",
+          "description": "Welche Aktion an das Gerät gesendet werden soll."
+        },
+        "config_entry_id": {
+          "name": "Konfigurationseintrag-ID",
+          "description": "Nur erforderlich, wenn mehr als ein Schellenberg-USB-Hub geladen ist."
+        }
+      }
     }
   },
   "issues": {

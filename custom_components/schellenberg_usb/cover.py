@@ -101,10 +101,18 @@ async def async_setup_entry(
 ) -> None:
     """Set up cover entities from the hub's saved blind subentries.
 
+    **Fixed:** this docstring used to also claim it backfills stable
+    blind IDs and forwards setup to the cover/sensor/switch platforms -
+    both stale. Backfilling (claim_blind_id() via __init__.py's own
+    _async_backfill_blind_ids()) runs once, hub-wide, in __init__.py
+    before async_forward_entry_setups() ever calls here - by the time
+    this runs it only reads each subentry's already-backfilled unique_id
+    (see stable_device_id's own fallback below). And this function IS
+    the cover platform's own async_setup_entry(), called BY that
+    forwarding, not something that itself forwards to it.
     Resolves each blind's stable device ID (falling back to legacy
-    device/enum fields for pre-migration blinds), creates or reassigns
-    the device registry device, backfills stable blind IDs, then
-    forwards setup to the cover/sensor/switch platforms.
+    device/enum fields for pre-migration blinds) and creates or
+    reassigns its own per-blind device registry device.
 
     Also creates one SchellenbergGroupCover for every saved
     SUBENTRY_TYPE_GROUP subentry it finds, independently of how many (if
@@ -491,7 +499,6 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             if identity != primary_identity
         )
         self._invert_direction = invert_direction
-        self._device_enum = self._command_enum
         self._config_entry_id = config_entry_id
         self._config_subentry_id = config_subentry_id
         blind_id_source = blind_id
@@ -654,9 +661,11 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
         with a richer, multi-valued history - "startup default", "restored
         HA state", "restored own backup", "calibration", "manual sync",
         "motor report", "primary status", "secondary identity activity",
-        "HA command", "unconfirmed stop" - so it is reused here as-is
-        rather than introducing a second, narrower motor-vs-estimate flag
-        that could drift out of sync with it.
+        "HA command", "unconfirmed stop", and the two "unconfirmed -
+        position update loop timed out"/"unconfirmed - backstop exhausted"
+        values - so it is reused here as-is rather than introducing a
+        second, narrower motor-vs-estimate flag that could drift out of
+        sync with it.
 
         Translated the same way the Developer Tools page already
         translates this same value (config_flow.py's own
@@ -3232,6 +3241,15 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
     async def async_set_cover_position(self, **kwargs: Any) -> None:
         """Move the cover to a specific position by chaining open/close."""
         target_position = kwargs[ATTR_POSITION]
+        # Tracked separately from the None->0 default just below: that
+        # default exists only so the comparisons/logging further down have
+        # a number to work with, never as a claim that the cover is
+        # actually, confirmedly at 0. Without this, set_cover_position(0)
+        # on a cover whose position was never yet confirmed (None) would
+        # compare its defaulted 0 against a requested 0, read as "already
+        # there", and return without ever sending a close command at all -
+        # found in review.
+        position_was_unknown = self._attr_current_cover_position is None
         if self._attr_current_cover_position is None:
             self._attr_current_cover_position = 0
         current_position = self._attr_current_cover_position
@@ -3243,7 +3261,7 @@ class SchellenbergCover(CoverEntity, RestoreEntity):
             target_position,
         )
 
-        if target_position == current_position:
+        if target_position == current_position and not position_was_unknown:
             if self._attr_is_opening or self._attr_is_closing:
                 _LOGGER.debug(
                     "Target position equals current position while moving, "
@@ -3356,6 +3374,7 @@ class SchellenbergGroupCover(CoverEntity):
         """Initialize a group cover from its subentry's saved shared identity."""
         self._api = api
         self._subentry_id = subentry_id
+        self._group_name = group_name
         self._group_device_id = group_device_id.upper()
         self._group_enum = group_enum.upper()
         self._attr_unique_id = f"{DOMAIN}_group_{subentry_id}"
@@ -3413,6 +3432,27 @@ class SchellenbergGroupCover(CoverEntity):
             self._group_enum,
         )
 
+    def _raise_command_failed(self, key: str) -> None:
+        """Raise the same translated, user-visible failure every other
+        cover in this integration raises when a write never reaches the
+        stick - see SchellenbergCover's own async_open_cover/async_close_
+        cover/async_stop_cover for the established pattern.
+
+        Found in review: this entity's own open/close/stop used to update
+        (or silently skip updating) self._attr_is_closed based on whether
+        the write succeeded, but never surfaced a failure to whoever
+        called the service - a command lost to a busy/disconnected stick
+        looked, from the UI, identical to one that worked.
+        """
+        reason = _translate_block_reason(
+            self.hass, self._api.transmit_block_reason
+        ) or _runtime_translation_text(self.hass, "command_not_sent")
+        raise HomeAssistantError(
+            _runtime_translation_text(
+                self.hass, key, name=self._group_name, reason=reason
+            )
+        )
+
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Send one open command to the shared group identity."""
         sent = await self._api.control_blind(
@@ -3421,8 +3461,9 @@ class SchellenbergGroupCover(CoverEntity):
             device_id=self._group_device_id,
             source="cover",
         )
-        if sent:
-            self._attr_is_closed = False
+        if not sent:
+            self._raise_command_failed("cover_open_failed")
+        self._attr_is_closed = False
         self.async_write_ha_state()
 
     async def async_close_cover(self, **kwargs: Any) -> None:
@@ -3433,8 +3474,9 @@ class SchellenbergGroupCover(CoverEntity):
             device_id=self._group_device_id,
             source="cover",
         )
-        if sent:
-            self._attr_is_closed = True
+        if not sent:
+            self._raise_command_failed("cover_close_failed")
+        self._attr_is_closed = True
         self.async_write_ha_state()
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
@@ -3445,10 +3487,12 @@ class SchellenbergGroupCover(CoverEntity):
         no real position estimate to update it with - see the class
         docstring for why that is never invented here.
         """
-        await self._api.control_blind(
+        sent = await self._api.control_blind(
             self._group_enum,
             CMD_STOP,
             device_id=self._group_device_id,
             source="cover",
         )
+        if not sent:
+            self._raise_command_failed("cover_stop_failed")
         self.async_write_ha_state()
