@@ -1380,6 +1380,63 @@ async def test_control_blind_with_retry_gives_up_while_still_waiting_for_the_loc
     connected_api._move_lock.release()
 
 
+async def test_control_blind_with_retry_rechecks_cancellation_right_before_the_write(
+    connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (K1, found in review): cancellation must be re-checked
+    immediately before the write, not only once at the top of this
+    method's own retry loop.
+
+    cancel_pending_move() can land for a call that is still only
+    *waiting* for the lock - after that call's own loop-top cancellation
+    check (the one right at the start of `while True`) has already
+    passed. A real stop winning the lock race ahead of it, running, and
+    releasing leaves nobody left waiting by the time this call's own
+    acquire() resolves, so has_priority_waiter() does not step it back
+    either - without a second cancellation check right before the write,
+    this now-cancelled move would still reach the stick immediately after
+    the very stop it was supposed to yield to. Reproduced here directly
+    via cancel_pending_move() and a manual lock release, standing in for
+    that stop's own control_blind_stop() call, rather than driving an
+    actual competing control_blind_stop() through the lock - the bug is
+    in this method's own re-check (or lack of it), not in how the lock
+    itself is won.
+
+    Raises MoveCancelled rather than returning False - see that
+    exception's own docstring (found in review, N1/N3/N7) for why a
+    cancellation must not be collapsed into a genuine-failure return.
+    """
+    monkeypatch.setattr(api_module, "MOVE_COMMAND_EXTRA_RESENDS", 0)
+    # Held here to stand in for another blind's own move/stop still
+    # occupying the lock - B's own acquire() below must genuinely queue
+    # instead of succeeding immediately, the same as it would while a
+    # stop was winning the lock race ahead of it.
+    await connected_api._move_lock.acquire()
+
+    task_b = asyncio.ensure_future(
+        connected_api.control_blind_with_retry("20", CMD_UP, device_id="BBBBBB")
+    )
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task_b.done()
+    assert written(connected_api) == []
+
+    # Registers this exact call's own cancellation - exactly what
+    # control_blind_stop()'s own cancel_pending_move() does - while B is
+    # still only queued for the lock, after B's own loop-top check
+    # (which ran before this) already passed.
+    connected_api.cancel_pending_move("BBBBBB", "20")
+
+    # The lock becomes free, as it would the instant that same stop's own
+    # control_blind_stop() call released it, with nobody else queued
+    # ahead of B - so has_priority_waiter() sees no one left waiting.
+    connected_api._move_lock.release()
+
+    with pytest.raises(api_module.MoveCancelled):
+        await asyncio.wait_for(task_b, timeout=1)
+    assert written(connected_api) == []
+
+
 async def test_control_blind_with_retry_treats_a_silent_ack_timeout_like_busy(
     connected_api: SchellenbergUsbApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2040,26 +2097,26 @@ async def test_control_blind_stop_skips_its_own_resend_once_cancelled(
     Mirrors test_control_blind_with_retry_skips_the_resend_once_a_stop_is_
     requested for this exact same mechanism on the stop side instead, but
     cannot reuse its instant-sleep-then-cancel-before-awaiting structure
-    unchanged: control_blind_with_retry() registers its own move_call_token
-    up front, before its first write, so that sibling test's early
-    cancel_pending_move() call always lands on a token already there to
-    find. control_blind_stop()'s own token is registered later - only
-    once the primary write is actually confirmed accepted (see this
-    method's own comment for why) - so with asyncio.sleep patched to
-    resolve instantly throughout, the detached task's entire first loop
-    iteration (its own delay, both checks, and the resend write itself)
-    would run to completion before this test coroutine ever regained
-    control from awaiting task, the same race test_control_blind_stop_
-    overlapping_calls_do_not_cross_contaminate_ack_times's own docstring
-    already describes from scratch, the one time this test gated the first
-    delay instead of the second. Gating only the *second* resend's own
-    delay behind an Event, and leaving the first to resolve instantly as
-    before, lets the first resend fire for real - proving this test rig
-    genuinely exercises that call site - while still deterministically
-    parking the detached task right before its second one, so
-    cancel_pending_move() can be called exactly there rather than racing
-    however the event loop happens to schedule the two relative to each
-    other.
+    unchanged: with asyncio.sleep patched to resolve instantly throughout,
+    the detached task's entire first loop iteration (its own delay, both
+    checks, and the resend write itself) would run to completion before
+    this test coroutine ever regained control from awaiting task, the
+    same race test_control_blind_stop_overlapping_calls_do_not_cross_
+    contaminate_ack_times's own docstring already describes from scratch,
+    the one time this test gated the first delay instead of the second.
+    Gating only the *second* resend's own delay behind an Event, and
+    leaving the first to resolve instantly as before, lets the first
+    resend fire for real - proving this test rig genuinely exercises that
+    call site - while still deterministically parking the detached task
+    right before its second one, so cancel_pending_move() can be called
+    exactly there rather than racing however the event loop happens to
+    schedule the two relative to each other.
+
+    This covers cancellation landing once the stop has already been
+    accepted and its resend task is already running; test_control_blind_
+    stop_registers_its_token_before_its_own_write_a2 below covers the
+    earlier case the A2 fix exists for - cancellation landing before this
+    call's own primary write has even gone out.
     """
     real_sleep = asyncio.sleep
     resend_sleep_calls = 0
@@ -2101,6 +2158,96 @@ async def test_control_blind_stop_skips_its_own_resend_once_cancelled(
     assert len(written(connected_api)) == 2
     assert connected_api._moves_in_progress == {}
     assert connected_api._move_cancel_requested == {}
+
+
+async def test_control_blind_stop_registers_its_token_before_its_own_write_a2(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """Regression (A2, found in review): control_blind_stop() must
+    register its own move_call_token in _moves_in_progress up front,
+    before its own primary write is even attempted - not only once that
+    write is confirmed accepted.
+
+    Previously, a new move command for this same identity, issued while
+    this stop was still only waiting for the lock or for the stick to go
+    idle, called cancel_pending_move() too early to find any token at
+    all - since none existed yet - so that cancellation request was
+    silently lost: once this stop's own later, detached resends then
+    fired on schedule, they could still land after, and re-stop, the new
+    move that had by then genuinely started. Holds _move_lock externally
+    to force control_blind_stop() to genuinely queue for it, so the
+    token's existence can be asserted before the primary write ever
+    happens - the one thing the pre-fix code could not do - and confirms
+    a cancel_pending_move() call made at that point is not lost: the
+    primary write itself still goes through and is still CONFIRMED (this
+    can never cancel the primary write, only the detached resends - see
+    this method's own docstring), but the resend that would otherwise
+    follow is skipped entirely.
+    """
+    await connected_api._move_lock.acquire()
+
+    task = asyncio.ensure_future(
+        connected_api.control_blind_stop(
+            "10", device_id="AAAAAA", stop_resends=1, stop_resend_delay=0
+        )
+    )
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task.done()
+    assert written(connected_api) == []
+    # The core of this fix: the token already exists, before the write.
+    assert len(connected_api._moves_in_progress.get(("AAAAAA", "10"), ())) == 1
+
+    connected_api.cancel_pending_move("AAAAAA", "10")
+    connected_api._move_lock.release()
+
+    await _run_until(lambda: len(written(connected_api)) == 1)
+    connected_api._handle_message("t1")  # the primary stop is still accepted
+    assert await asyncio.wait_for(task, timeout=1) is StopOutcome.CONFIRMED
+
+    await connected_api.hass.async_block_till_done()
+    # The resend never fired - cancellation, registered before the write,
+    # was found by the detached resend task's very first check.
+    assert len(written(connected_api)) == 1
+    assert connected_api._moves_in_progress == {}
+
+
+async def test_control_blind_stop_releases_its_token_when_its_own_task_is_cancelled(
+    connected_api: SchellenbergUsbApi,
+) -> None:
+    """Regression (found in a later review round): the owning task being
+    cancelled - e.g. an integration unload/reload while a stop is still
+    in flight - must not leak this call's own move_call_token forever.
+
+    control_blind_stop() registers its token up front, before its own
+    primary write (A2, see the sibling test above), but used to release
+    it only from two explicit, enumerated exit points (FAILED, and the
+    budget-exhausted fall-through) - any interruption that unwound the
+    method any other way, such as asyncio.CancelledError landing while
+    awaiting the ack event here, skipped both and left the token sitting
+    in _moves_in_progress forever, with no later call ever able to clean
+    it up. The whole method body is now wrapped in a single try/finally
+    (mirroring control_blind_with_retry()'s own identical
+    resend_task_spawned pattern) that releases the token on any exit
+    that did not hand it off to the detached resend task.
+    """
+    task = asyncio.ensure_future(
+        connected_api.control_blind_stop("10", device_id="AAAAAA")
+    )
+    await _run_until(lambda: len(written(connected_api)) == 1)
+    # Still awaiting the ack event here - the one place the pre-fix code
+    # had no cleanup for at all.
+    assert len(connected_api._moves_in_progress.get(("AAAAAA", "10"), ())) == 1
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert connected_api._moves_in_progress == {}
+    # The inner try/finally releasing _move_lock is untouched by this fix
+    # and already worked before it - asserted here too, so a regression
+    # in the lock's own release isn't mistaken for this fix working.
+    assert connected_api._move_lock.locked() is False
 
 
 async def test_control_blind_stop_logs_the_transmitter_wait_before_writing(
@@ -2222,6 +2369,30 @@ async def test_control_blind_stop_falls_back_to_a_plain_write_when_the_lock_is_b
         assert len(written(connected_api)) == 1
     finally:
         connected_api._move_lock.release()
+
+
+def test_stop_retry_budget_covers_several_near_simultaneous_stops_n6() -> None:
+    """Regression (N6, found in review): STOP_RETRY_BUDGET must stay at
+    8.0s, not the old 2.0s, which covered only about one contended stop.
+
+    A 3rd+ near-simultaneous stop (e.g. all shutters stopped together -
+    the real 6-shutter deployment this was found against) exhausts a
+    2.0s budget, since each is served one at a time by the shared
+    stick/lock and needs its own ~1.1-1.2s transmit cycle (see this
+    constant's own comment in api.py) - test_control_blind_stop_falls_
+    back_to_a_plain_write_when_the_lock_is_busy above already proves what
+    happens once the budget runs out: a fall back to the plain, unlocked,
+    unretried write, which can then silently collide with another
+    blind's own transmission and be dropped as "tE" with no further
+    retry, while the dashboard still shows the blind as stopped. 8.0s
+    instead covers up to six near-simultaneous stops with margin. A
+    behavioral test would need several real seconds of genuine lock
+    contention to exercise this directly (see that same sibling test's
+    own docstring on why a fake clock cannot substitute for real elapsed
+    time here) - this pins the one number that actually encodes the fix
+    instead, so an accidental revert is still caught.
+    """
+    assert api_module.STOP_RETRY_BUDGET == 8.0
 
 
 async def test_control_blind_stop_reports_failed_when_even_the_fallback_write_fails(
@@ -2790,7 +2961,8 @@ async def test_cancel_pending_move_ends_a_waiting_retry_loop_for_that_device(
     connected_api._handle_message("tE")  # busy - loop goes around to retry
     connected_api.cancel_pending_move("ABCDEF", "10")
 
-    assert await asyncio.wait_for(task, timeout=1) is False
+    with pytest.raises(api_module.MoveCancelled):
+        await asyncio.wait_for(task, timeout=1)
     # No resend after the busy reply - cancellation was picked up at the
     # next loop-iteration boundary instead.
     assert len(written(connected_api)) == 1
@@ -2901,7 +3073,8 @@ async def test_cancel_pending_move_is_not_clobbered_by_a_concurrent_second_move(
     connected_api._handle_message("tE")  # busy - sends A's loop around again
     connected_api.cancel_pending_move("AAAAAA", "10")
 
-    assert await asyncio.wait_for(task_a, timeout=1) is False
+    with pytest.raises(api_module.MoveCancelled):
+        await asyncio.wait_for(task_a, timeout=1)
     # A's own open command was written exactly once - no resend after the
     # busy reply - no matter what B itself has done by now: "tE" never
     # touches _transmitter_idle (see _handle_message()'s own t1/t0/tE

@@ -53,7 +53,7 @@
         },
         "calibration_initial_state": {
           "title": "Bevor Sie beginnen",
-          "description": "Um {device_name} genau zu kalibrieren, muss Home Assistant wissen, welche Fahrtrichtung des Rollladens zuerst kalibriert werden soll.{recalibration_notice}",
+          "description": "Um {device_name} genau zu kalibrieren, muss die Schellenberg-USB-Integration wissen, welche Fahrtrichtung des Rollladens zuerst kalibriert werden soll.{recalibration_notice}",
           "data": {
             "initial_state": "Wie ist der aktuelle Zustand des Rollladens?"
           },
@@ -61,17 +61,17 @@
         },
         "calibration_open_instruction": {
           "title": "Rollladen öffnen",
-          "description": "Jetzt messen wir, wie lange es dauert, {device_name} zu öffnen. Drücken Sie Start **und dann** die Öffnen-Taste an der Steuerung, um die Messung zu starten. Die Kalibrierung startet erst, wenn eine Aufwärtsbewegungsnachricht vom Rollladen zu Home Assistant übermittelt wurde und danach von Home Assistant verarbeitet wurde.",
+          "description": "Jetzt messen wir, wie lange es dauert, {device_name} zu öffnen. Drücken Sie Start **und dann** die Öffnen-Taste an der Steuerung, um die Messung zu starten. Die Kalibrierung startet erst, wenn eine Aufwärtsbewegungsnachricht vom Rollladen zur Schellenberg-USB-Integration übermittelt und danach von ihr verarbeitet wurde.",
           "submit": "Start"
         },
         "calibration_close_instruction": {
           "title": "Rollladen schließen",
-          "description": "Jetzt messen wir, wie lange es dauert, {device_name} zu schließen. Drücken Sie Start **und dann** die Schließen-Taste an der Steuerung, um die Kalibrierung zu starten. Die Kalibrierung startet erst, wenn eine Abwärtsbewegungsnachricht vom Rollladen zu Home Assistant übermittelt wurde und danach von Home Assistant verarbeitet wurde.",
+          "description": "Jetzt messen wir, wie lange es dauert, {device_name} zu schließen. Drücken Sie Start **und dann** die Schließen-Taste an der Steuerung, um die Kalibrierung zu starten. Die Kalibrierung startet erst, wenn eine Abwärtsbewegungsnachricht vom Rollladen zur Schellenberg-USB-Integration übermittelt und danach von ihr verarbeitet wurde.",
           "submit": "Start"
         },
         "calibration_timeout_choice": {
           "title": "Keine Rückmeldung vom Rollladen",
-          "description": "Home Assistant hat die erwartete Bewegung nicht rechtzeitig erkannt. Versuchen Sie es erneut, oder geben Sie die Laufzeiten stattdessen manuell ein.",
+          "description": "Die Schellenberg-USB-Integration hat die erwartete Bewegung nicht rechtzeitig erkannt. Versuchen Sie es erneut, oder geben Sie die Laufzeiten stattdessen manuell ein.",
           "menu_options": {
             "calibration_retry": "Erneut versuchen",
             "manual_times": "Rollladenmotorlaufzeiten manuell festlegen"
@@ -153,7 +153,7 @@
         },
         "discover_status": {
           "title": "Fernbedienungssignale erfassen",
-          "description": "Ausgewähltes Gerät: {selected_blind}\nBefehls-/Sendeidentität: {command_identity}\n\nVerwenden Sie nach dem Drücken auf Empfang starten die Original-Schellenberg-Fernbedienung für diesen Kanal des Geräts: Drücken Sie AUF, STOPP, ZU, STOPP. Home Assistant lauscht 45 Sekunden lang und gruppiert jede empfangene Geräte-ID, jeden Enum-Wert, Befehl und Zeitstempel.",
+          "description": "Ausgewähltes Gerät: {selected_blind}\nBefehls-/Sendeidentität: {command_identity}\n\nVerwenden Sie nach dem Drücken auf Empfang starten die Original-Schellenberg-Fernbedienung für diesen Kanal des Geräts: Drücken Sie AUF, STOPP, ZU, STOPP. Die Schellenberg-USB-Integration lauscht 45 Sekunden lang und gruppiert jede empfangene Geräte-ID, jeden Enum-Wert, Befehl und Zeitstempel.",
           "submit": "Empfang starten"
         },
         "confirm_status_discovery": {
@@ -202,7 +202,7 @@
         },
         "teach_motor": {
           "title": "Einen neuen Rollladen anlernen, um ihn mit diesem Rollladen zu überschreiben",
-          "description": "Ausgewähltes Gerät: {selected_blind}\nBefehls-/Sendeidentität: {command_device_id}/{command_enum}\n\nAchtung: Die bestehenden Motordaten werden nach diesem Vorgang überschrieben.\n\nOptional: Wählen Sie vor dem Senden den Kanal des Geräts an einer bereits gekoppelten Original-Fernbedienung aus, drücken Sie deren Programmiertaste, bis die Kanal-LED blinkt, und drücken Sie anschließend auf die Stopptaste auf der Fernbedienung. Home Assistant sendet den Anlernbefehl 60, wartet auf die ACK-Bestätigung des Sticks, sendet den Abschlussbefehl 40 auf demselben Enum-Wert und führt anschließend einen kurzen Auf/Stopp-Test an dem Gerät durch. Die ACK-Bestätigungen des Sticks belegen nicht, dass das Gerät den Anlerncode Enum 60 gelernt hat oder sich bewegt hat. Wiederholen Sie Befehl 60 nicht außerhalb der Motorprogrammiersequenz; er kann auch die Drehrichtung ändern.",
+          "description": "Ausgewähltes Gerät: {selected_blind}\nBefehls-/Sendeidentität: {command_device_id}/{command_enum}\n\nAchtung: Die bestehenden Motordaten werden nach diesem Vorgang überschrieben.\n\nOptional: Wählen Sie vor dem Senden den Kanal des Geräts an einer bereits gekoppelten Original-Fernbedienung aus, drücken Sie deren Programmiertaste, bis die Kanal-LED blinkt, und drücken Sie anschließend auf die Stopptaste auf der Fernbedienung. Die Schellenberg-USB-Integration sendet den Anlernbefehl 60, wartet auf die ACK-Bestätigung des Sticks, sendet den Abschlussbefehl 40 auf demselben Enum-Wert und führt anschließend einen kurzen Auf/Stopp-Test an dem Gerät durch. Die ACK-Bestätigungen des Sticks belegen nicht, dass das Gerät den Anlerncode Enum 60 gelernt hat oder sich bewegt hat. Wiederholen Sie Befehl 60 nicht außerhalb der Motorprogrammiersequenz; er kann auch die Drehrichtung ändern.",
           "submit": "Anlernbefehl an das Gerät senden und testen"
         },
         "send_raw_command": {
@@ -261,7 +261,8 @@
         },
         "members": {
           "title": "Zugehörige Rollläden auswählen",
-          "description": "Wählen Sie die Rollläden aus, die diese Gruppe gemeinsam bewegen soll. Wählen Sie hier mindestens zwei Rollläden aus. Jeder hier ausgewählte Rollladen bekommt den gemeinsamen Kanal dieser Gruppe im nächsten Schritt angelernt. Home Assistant entfernt den eigenen, individuellen Eintrag jedes hier ausgewählten Rollladens in dem Moment, in dem Sie auf Weiter klicken, da es danach nicht überprüfen kann, welche Motoren ihre alte Kopplung tatsächlich behalten haben.",
+          "description": "Wählen Sie die Rollläden aus, die diese Gruppe gemeinsam bewegen soll. Wählen Sie hier mindestens zwei Rollläden aus. Jeder hier ausgewählte Rollladen bekommt den gemeinsamen Kanal dieser Gruppe im nächsten Schritt angelernt. Die Schellenberg-USB-Integration entfernt den eigenen, individuellen Eintrag jedes hier ausgewählten Rollladens, sobald dieser Schritt erfolgreich abgeschlossen wird und zum nächsten Schritt übergegangen wird, da sie danach nicht überprüfen kann, welche Motoren ihre alte Kopplung tatsächlich behalten haben.",
+          "submit": "Weiter",
           "data": {
             "group_members": "Zugehörige Rollläden"
           }

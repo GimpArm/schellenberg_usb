@@ -53,7 +53,7 @@
         },
         "calibration_initial_state": {
           "title": "Antes de empezar",
-          "description": "Para calibrar {device_name} con precisión, Home Assistant necesita saber qué dirección de movimiento de la persiana debe calibrarse primero.{recalibration_notice}",
+          "description": "Para calibrar {device_name} con precisión, la integración Schellenberg USB necesita saber qué dirección de movimiento de la persiana debe calibrarse primero.{recalibration_notice}",
           "data": {
             "initial_state": "¿Cómo está la persiana actualmente?"
           },
@@ -61,17 +61,17 @@
         },
         "calibration_open_instruction": {
           "title": "Abrir la persiana",
-          "description": "Ahora mediremos cuánto tiempo tarda en abrirse {device_name}. Pulse Iniciar **y luego** el botón de apertura en el control para iniciar la medición. La calibración solo comienza cuando Home Assistant recibe un mensaje de movimiento ascendente de la persiana y este es procesado por Home Assistant.",
+          "description": "Ahora mediremos cuánto tiempo tarda en abrirse {device_name}. Pulse Iniciar **y luego** el botón de apertura en el control para iniciar la medición. La calibración solo comienza cuando la integración Schellenberg USB recibe un mensaje de movimiento ascendente de la persiana y lo procesa.",
           "submit": "Iniciar"
         },
         "calibration_close_instruction": {
           "title": "Cerrar la persiana",
-          "description": "Ahora mediremos cuánto tiempo tarda en cerrarse {device_name}. Pulse Iniciar **y luego** el botón de cierre en el control para iniciar la calibración. La calibración solo comienza cuando Home Assistant recibe un mensaje de movimiento descendente de la persiana y este es procesado por Home Assistant.",
+          "description": "Ahora mediremos cuánto tiempo tarda en cerrarse {device_name}. Pulse Iniciar **y luego** el botón de cierre en el control para iniciar la calibración. La calibración solo comienza cuando la integración Schellenberg USB recibe un mensaje de movimiento descendente de la persiana y lo procesa.",
           "submit": "Iniciar"
         },
         "calibration_timeout_choice": {
           "title": "Sin respuesta de la persiana",
-          "description": "Home Assistant no detectó el movimiento esperado a tiempo. Vuelva a intentarlo o introduzca los tiempos de recorrido manualmente.",
+          "description": "La integración Schellenberg USB no detectó el movimiento esperado a tiempo. Vuelva a intentarlo o introduzca los tiempos de recorrido manualmente.",
           "menu_options": {
             "calibration_retry": "Volver a intentarlo",
             "manual_times": "Establecer manualmente los tiempos de recorrido del motor de la persiana"
@@ -153,7 +153,7 @@
         },
         "discover_status": {
           "title": "Captar señales del mando a distancia",
-          "description": "Dispositivo seleccionado: {selected_blind}\nIdentidad de comando/transmisión: {command_identity}\n\nUtilice el mando a distancia original de Schellenberg para este canal de dispositivo después de pulsar Iniciar escucha: pulse ARRIBA, STOP, ABAJO, STOP. Home Assistant escucha durante 45 segundos y agrupa cada ID de dispositivo, valor enum, comando y marca de tiempo recibidos.",
+          "description": "Dispositivo seleccionado: {selected_blind}\nIdentidad de comando/transmisión: {command_identity}\n\nUtilice el mando a distancia original de Schellenberg para este canal de dispositivo después de pulsar Iniciar escucha: pulse ARRIBA, STOP, ABAJO, STOP. La integración Schellenberg USB escucha durante 45 segundos y agrupa cada ID de dispositivo, valor enum, comando y marca de tiempo recibidos.",
           "submit": "Iniciar escucha"
         },
         "confirm_status_discovery": {
@@ -202,7 +202,7 @@
         },
         "teach_motor": {
           "title": "Emparejar una persiana nueva y sobrescribirla con los datos de esta persiana",
-          "description": "Dispositivo seleccionado: {selected_blind}\nEnum de comando: {command_device_id}/{command_enum}\n\nAtención: los datos de motor existentes se sobrescribirán tras este proceso.\n\nOpcional: Seleccione antes de enviar el canal del dispositivo en un mando a distancia original ya emparejado, pulse su botón de programación hasta que el LED del canal parpadee y, a continuación, pulse el botón Stop del mando a distancia. Home Assistant envía el comando de aprendizaje 60, espera la confirmación ACK de la memoria, envía el comando de finalización 40 en el mismo valor enum y realiza una breve prueba de Arriba/Stop en el dispositivo. Las confirmaciones ACK de la memoria no demuestran que el dispositivo haya aprendido el código de aprendizaje enum 60 ni que se haya movido. No repita el comando 60 fuera de la secuencia de programación del motor; también puede cambiar la dirección de giro.",
+          "description": "Dispositivo seleccionado: {selected_blind}\nEnum de comando: {command_device_id}/{command_enum}\n\nAtención: los datos de motor existentes se sobrescribirán tras este proceso.\n\nOpcional: Seleccione antes de enviar el canal del dispositivo en un mando a distancia original ya emparejado, pulse su botón de programación hasta que el LED del canal parpadee y, a continuación, pulse el botón Stop del mando a distancia. La integración Schellenberg USB envía el comando de aprendizaje 60, espera la confirmación ACK de la memoria, envía el comando de finalización 40 en el mismo valor enum y realiza una breve prueba de Arriba/Stop en el dispositivo. Las confirmaciones ACK de la memoria no demuestran que el dispositivo haya aprendido el código de aprendizaje enum 60 ni que se haya movido. No repita el comando 60 fuera de la secuencia de programación del motor; también puede cambiar la dirección de giro.",
           "submit": "Enviar comando de aprendizaje al dispositivo y probar"
         },
         "send_raw_command": {
@@ -261,7 +261,8 @@
         },
         "members": {
           "title": "Seleccionar persianas miembro",
-          "description": "Elija las persianas que este grupo debe mover juntas. Elija aquí al menos dos persianas. Cada persiana seleccionada aquí recibirá el canal compartido de este grupo en el siguiente paso. Home Assistant elimina la entrada individual propia de cada persiana seleccionada en el momento en que pulse Continuar, ya que después no puede comprobar qué motores conservaron realmente su antiguo emparejamiento.",
+          "description": "Elija las persianas que este grupo debe mover juntas. Elija aquí al menos dos persianas. Cada persiana seleccionada aquí recibirá el canal compartido de este grupo en el siguiente paso. La integración Schellenberg USB elimina la entrada individual propia de cada persiana seleccionada en cuanto este paso se complete correctamente y pase al siguiente paso, ya que después no puede comprobar qué motores conservaron realmente su antiguo emparejamiento.",
+          "submit": "Continuar",
           "data": {
             "group_members": "Persianas miembro"
           }

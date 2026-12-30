@@ -340,7 +340,7 @@ CONF_STOP_RESEND_DELAY = "stop_resend_delay_seconds"
 # keeps retrying control_blind_stop() for one target-reached episode
 # before giving up and reporting the position as unknown instead of a
 # stale number (see StopOutcome in api.py). This is deliberately much
-# longer than api.py's own STOP_RETRY_BUDGET (2.0s), which only bounds
+# longer than api.py's own STOP_RETRY_BUDGET (8.0s), which only bounds
 # one single call to control_blind_stop() - this constant bounds this
 # loop calling it again, and again, once per ~0.2s tick, across however
 # many of those single calls it takes. The two have different jobs:
@@ -410,17 +410,24 @@ POSITION_UPDATE_LOOP_TIMEOUT_SECONDS = 120.0
 # redundant piggyback onto. See that check's own comment at its call site
 # for why the stop side's resend does not need the same check.
 #
-# What that check cannot see is a stop that never goes through this
-# integration's own command path at all - a physical remote, or the local
-# buttons on an electric strap winder (a small motor retrofitted into
-# the housing, with local up/down buttons in place of a hand crank),
-# observed here only as a passive
-# wire-level echo with no corresponding cancel_pending_move() call. That
-# case has no timing floor to bound it by (unlike a stop issued through
-# control_blind_stop(), which needs to acquire the lock, wait for the
-# transmitter to go idle, write, and get acked - comfortably more than one
-# full transmit cycle, ~1.1-1.2s per real logs) and is not closed by
-# anything in this module today. That residual window is the same kind of
+# What that check cannot fully close is a stop that never goes through
+# this integration's own command path at all - a physical remote, or the
+# local buttons on an electric strap winder (a small motor retrofitted
+# into the housing, with local up/down buttons in place of a hand crank).
+# _apply_decoded_event()'s own STOPPED branch (cover.py) does call
+# cancel_pending_move() for this too, once it decodes that stop's own
+# echo - corrected here, found in review (D3): an earlier version of this
+# comment claimed no such call exists for this case at all, which is not
+# accurate. The residual gap is one of timing, not absence: unlike a stop
+# issued through this integration's own control_blind_stop(), which calls
+# cancel_pending_move() synchronously before ever writing and needs to
+# acquire the lock, wait for the transmitter to go idle, write, and get
+# acked (comfortably more than one full transmit cycle, ~1.1-1.2s per
+# real logs), a physical stop's own cancellation only runs once its echo
+# is actually decoded - strictly after the physical motor has already
+# stopped - so it has no comparable timing floor to bound it by, and is
+# not closed by anything in this module today. That residual window is
+# the same kind of
 # accepted, documented trade-off STOP_COMMAND_EXTRA_RESENDS's own resend
 # already carries (there, colliding with a different blind's write; here,
 # racing an externally-originated stop for this same blind) - not a defect

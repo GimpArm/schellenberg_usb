@@ -53,7 +53,7 @@
         },
         "calibration_initial_state": {
           "title": "Avant de commencer",
-          "description": "Pour calibrer {device_name} avec précision, Home Assistant doit savoir quelle direction de mouvement du volet doit être calibrée en premier.{recalibration_notice}",
+          "description": "Pour calibrer {device_name} avec précision, l'intégration Schellenberg USB doit savoir quelle direction de mouvement du volet doit être calibrée en premier.{recalibration_notice}",
           "data": {
             "initial_state": "Quel est l'état actuel du volet ?"
           },
@@ -61,17 +61,17 @@
         },
         "calibration_open_instruction": {
           "title": "Ouvrir le volet",
-          "description": "Nous allons maintenant mesurer le temps nécessaire pour ouvrir {device_name}. Appuyez sur Démarrer **puis** sur le bouton d'ouverture de la commande pour lancer la mesure. La calibration ne démarre que lorsqu'un message de mouvement vers le haut du volet a été transmis à Home Assistant et ensuite traité par Home Assistant.",
+          "description": "Nous allons maintenant mesurer le temps nécessaire pour ouvrir {device_name}. Appuyez sur Démarrer **puis** sur le bouton d'ouverture de la commande pour lancer la mesure. La calibration ne démarre que lorsqu'un message de mouvement vers le haut du volet a été transmis à l'intégration Schellenberg USB et ensuite traité par elle.",
           "submit": "Démarrer"
         },
         "calibration_close_instruction": {
           "title": "Fermer le volet",
-          "description": "Nous allons maintenant mesurer le temps nécessaire pour fermer {device_name}. Appuyez sur Démarrer **puis** sur le bouton de fermeture de la commande pour lancer la calibration. La calibration ne démarre que lorsqu'un message de mouvement vers le bas du volet a été transmis à Home Assistant et ensuite traité par Home Assistant.",
+          "description": "Nous allons maintenant mesurer le temps nécessaire pour fermer {device_name}. Appuyez sur Démarrer **puis** sur le bouton de fermeture de la commande pour lancer la calibration. La calibration ne démarre que lorsqu'un message de mouvement vers le bas du volet a été transmis à l'intégration Schellenberg USB et ensuite traité par elle.",
           "submit": "Démarrer"
         },
         "calibration_timeout_choice": {
           "title": "Aucune réponse du volet",
-          "description": "Home Assistant n'a pas détecté le mouvement attendu à temps. Réessayez, ou saisissez les durées de course manuellement.",
+          "description": "L'intégration Schellenberg USB n'a pas détecté le mouvement attendu à temps. Réessayez, ou saisissez les durées de course manuellement.",
           "menu_options": {
             "calibration_retry": "Réessayer",
             "manual_times": "Définir manuellement les durées de course du moteur du volet"
@@ -153,7 +153,7 @@
         },
         "discover_status": {
           "title": "Capter les signaux de la télécommande",
-          "description": "Appareil sélectionné : {selected_blind}\nIdentité de commande/transmission : {command_identity}\n\nAprès avoir appuyé sur Démarrer l'écoute, utilisez la télécommande Schellenberg d'origine pour ce canal d'appareil : appuyez sur HAUT, STOP, BAS, STOP. Home Assistant écoute pendant 45 secondes et regroupe chaque ID d'appareil, valeur d'énumération, commande et horodatage reçus.",
+          "description": "Appareil sélectionné : {selected_blind}\nIdentité de commande/transmission : {command_identity}\n\nAprès avoir appuyé sur Démarrer l'écoute, utilisez la télécommande Schellenberg d'origine pour ce canal d'appareil : appuyez sur HAUT, STOP, BAS, STOP. L'intégration Schellenberg USB écoute pendant 45 secondes et regroupe chaque ID d'appareil, valeur d'énumération, commande et horodatage reçus.",
           "submit": "Démarrer l'écoute"
         },
         "confirm_status_discovery": {
@@ -202,7 +202,7 @@
         },
         "teach_motor": {
           "title": "Coupler un volet neuf et l'écraser avec les données de ce volet",
-          "description": "Appareil sélectionné : {selected_blind}\nIdentité de commande/transmission : {command_device_id}/{command_enum}\n\nAttention : les données moteur existantes seront écrasées après cette opération.\n\nFacultatif : Avant d'envoyer, sélectionnez le canal de l'appareil sur une télécommande d'origine déjà appairée, appuyez sur son bouton de programmation jusqu'à ce que la LED du canal clignote, puis appuyez sur le bouton Stop de la télécommande. Home Assistant envoie la commande d'apprentissage 60, attend l'accusé de réception ACK de la clé, envoie la commande de fin 40 sur la même valeur d'énumération et effectue ensuite un court test Haut/Stop sur l'appareil. Les accusés de réception ACK de la clé ne prouvent pas que l'appareil a appris le code d'apprentissage énumération 60 ou qu'il a bougé. Ne répétez pas la commande 60 en dehors de la séquence de programmation du moteur ; elle peut également modifier le sens de rotation.",
+          "description": "Appareil sélectionné : {selected_blind}\nIdentité de commande/transmission : {command_device_id}/{command_enum}\n\nAttention : les données moteur existantes seront écrasées après cette opération.\n\nFacultatif : Avant d'envoyer, sélectionnez le canal de l'appareil sur une télécommande d'origine déjà appairée, appuyez sur son bouton de programmation jusqu'à ce que la LED du canal clignote, puis appuyez sur le bouton Stop de la télécommande. L'intégration Schellenberg USB envoie la commande d'apprentissage 60, attend l'accusé de réception ACK de la clé, envoie la commande de fin 40 sur la même valeur d'énumération et effectue ensuite un court test Haut/Stop sur l'appareil. Les accusés de réception ACK de la clé ne prouvent pas que l'appareil a appris le code d'apprentissage énumération 60 ou qu'il a bougé. Ne répétez pas la commande 60 en dehors de la séquence de programmation du moteur ; elle peut également modifier le sens de rotation.",
           "submit": "Envoyer la commande d'apprentissage à l'appareil et tester"
         },
         "send_raw_command": {
@@ -261,7 +261,8 @@
         },
         "members": {
           "title": "Sélectionner les volets membres",
-          "description": "Choisissez les volets que ce groupe doit déplacer ensemble. Choisissez ici au moins deux volets. Chaque volet sélectionné ici recevra le canal partagé de ce groupe à l'étape suivante. Home Assistant supprime l'entrée individuelle propre à chaque volet sélectionné dès que vous cliquez sur Continuer, car il ne peut pas vérifier ensuite quels moteurs ont effectivement conservé leur appairage précédent.",
+          "description": "Choisissez les volets que ce groupe doit déplacer ensemble. Choisissez ici au moins deux volets. Chaque volet sélectionné ici recevra le canal partagé de ce groupe à l'étape suivante. L'intégration Schellenberg USB supprime l'entrée individuelle propre à chaque volet sélectionné dès que cette étape aboutit et passe à l'étape suivante, car elle ne peut pas vérifier ensuite quels moteurs ont effectivement conservé leur appairage précédent.",
+          "submit": "Continuer",
           "data": {
             "group_members": "Volets membres"
           }

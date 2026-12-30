@@ -474,11 +474,12 @@ class CalibrationFlowHandler:
         whichever leg already has a real, measured value when the person
         abandons a live calibration for manual entry after the *other*
         leg's own timeout, instead of asking them to re-enter or guess a
-        number Home Assistant already knows precisely - see that
-        method's own docstring. At most one of the two is ever non-None
-        here: both becoming set means the live run already completed and
-        moved on to async_step_calibration_complete() instead of ever
-        offering manual entry again.
+        number this integration's own calibration run already measured
+        precisely - see that method's own docstring. At most one of the
+        two is ever non-None here: both becoming set means the live run
+        already completed and moved on to
+        async_step_calibration_complete() instead of ever offering
+        manual entry again.
         """
         return self._open_time, self._close_time
 

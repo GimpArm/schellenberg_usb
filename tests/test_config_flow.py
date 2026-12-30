@@ -1169,10 +1169,11 @@ async def test_calibration_timeout_manual_choice_prefills_the_leg_already_measur
     CalibrationFlowHandler.recorded_leg_times() (options_flow_
     calibration.py) exists for: async_step_manual_times() (config_flow.py)
     must pre-fill the open leg's own already-measured time instead of
-    asking the person to re-enter or guess a number Home Assistant
-    already knows precisely. Proven here by omitting CONF_OPEN_TIME_
-    SECONDS from the submitted user_input entirely - exactly how a real
-    flow manager receives a numeric field nobody touched - and relying on
+    asking the person to re-enter or guess a number the Schellenberg USB
+    integration already measured precisely. Proven here by omitting
+    CONF_OPEN_TIME_SECONDS from the submitted user_input entirely -
+    exactly how a real flow manager receives a numeric field nobody
+    touched - and relying on
     the schema's own default to fill it in, which that field must have
     or probatio would re-show this same form with a validation error
     instead of proceeding.
@@ -4337,8 +4338,8 @@ def test_status_discovery_choice_matches_discover_status_capture_wording() -> No
     async_step_discover_status() the developer_tools menu entry also
     leads to. Must not say "anlernen"/"train"/"entrenar"/"apprendre"
     here, which is inaccurate for what actually happens - nothing is
-    taught, Home Assistant only listens to and records the remote's
-    radio signals for 45 seconds (see discover_status's own
+    taught, the Schellenberg USB integration only listens to and
+    records the remote's radio signals for 45 seconds (see discover_status's own
     description) - and must instead match developer_tools' and
     discover_status's own "erfassen"/"capture"/"captar"/"capter"
     wording, since status_discovery_choice.title and

@@ -109,8 +109,8 @@ such as `cover.extension_0_extension_0`.
    pairing button on the device or the programming button on an already-paired
    remote control followed by a stop command to the motor - both techniques are
    recognized by this same step.
-6. Home Assistant listens for pairing/status information and sends the teach
-   sequence to the USB stick.
+6. The Schellenberg USB integration listens for pairing/status information and
+   sends the teach sequence to the USB stick.
 7. Give the device a friendly name, for example `Livingroomshutter`.
 8. Run the calibration and save the device.
 
@@ -163,7 +163,8 @@ The required button combination depends on the control device.
 ## Calibration explained simply
 
 Calibration measures how long the blind takes to travel fully open and fully
-closed. Home Assistant uses those times to estimate its position:
+closed. The Schellenberg USB integration uses those times to estimate its
+position:
 
 - `100%` means fully open.
 - `0%` means fully closed.
@@ -219,7 +220,7 @@ will continue to be estimated from Home Assistant commands and travel times.
 
 ## Position tracking
 
-Home Assistant estimates position using:
+The Schellenberg USB integration estimates position using:
 
 - Open, Close, and Stop commands sent by Home Assistant
 - Recognized Open, Close, and Stop frames from the original remote or motor
@@ -234,7 +235,7 @@ a recognized status frame, the estimate may drift.
 
 A Schellenberg motor can usually learn and answer to several remotes, or several
 remote channels, at once - that's a property of the motor's own hardware, not a
-limit of this integration. Home Assistant's own position tracking is narrower
+limit of this integration. This integration's own position tracking is narrower
 than that: it only recognizes the specific RF identities it has actually
 discovered and saved as the primary (and optional secondary) status identity,
 during calibration or **Capture remote-control signals**.
@@ -244,9 +245,9 @@ In practice:
 - Moving the blind with a remote or channel that was included when you ran
   discovery/calibration keeps the estimated position in sync, the same as a
   command sent from Home Assistant itself.
-- Moving it with a *different* remote or channel - one Home Assistant has never
-  seen a recognized frame from - still moves the blind normally, but Home
-  Assistant has no way to notice. The estimated position will drift until a
+- Moving it with a *different* remote or channel - one this integration has
+  never seen a recognized frame from - still moves the blind normally, but the
+  integration has no way to notice. The estimated position will drift until a
   manual position sync or the next Home Assistant-initiated move corrects it.
 - If you regularly use more than one remote on the same motor, run **Capture
   remote-control signals** once per remote. A frame stream that doesn't
