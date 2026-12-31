@@ -96,6 +96,8 @@ from custom_components.schellenberg_usb.device_registry_compat import (
 from custom_components.schellenberg_usb.runtime_translation_text import (
     runtime_translation_text,
 )
+from tests.conftest import written
+from tests.test_api import _run_until
 
 
 class _FakeClock:
@@ -1171,6 +1173,265 @@ async def test_async_close_cover_clears_guessed_flag_even_if_the_takeover_write_
     assert cover._position_tracking_is_guessed is False
 
 
+async def test_async_open_cover_consumes_pending_flag_when_the_takeover_write_fails(
+    hass: HomeAssistant,
+) -> None:
+    """Regression (W1, the 6th leak site, found in review): a reversal
+    that tears down a previous move's own tracking above - see
+    test_async_open_cover_clears_guessed_flag_even_if_the_takeover_write_
+    fails above for the identical _position_tracking_is_guessed gap - but
+    then never actually sends must not leave that previous move's own
+    self._move_start_report_pending stuck True. Corrected in review: a
+    later stop pressed on the now-settled cover would not itself show the
+    stale start (async_stop_cover() also requires self._move_start_time is
+    not None - see its own docstring, W1 - which this failure branch
+    already clears), but a later, genuinely unrelated DEVICE-confirmed
+    report (a stray STOPPED echo, a delayed "sl" frame) reads the flag
+    directly, not was_opening_before_stop/was_closing_before_stop, and
+    would still wrongly show the aborted reversal's own, by-then-stale
+    previous move start instead of falling back to live.
+    """
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=False)
+    api.transmit_block_reason = "disconnected"  # stable code, see api.py
+    cover = _build_cover(hass, api)
+    cover._async_cancel_position_tracking = AsyncMock()  # type: ignore[method-assign]
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    cover._position_update_task = fake_task
+    cover._attr_is_closing = True
+    cover._move_start_time = 1234.5
+    cover._move_start_position = 73
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = True
+
+    with pytest.raises(HomeAssistantError):
+        await cover.async_open_cover()
+
+    assert cover._move_start_report_pending is False
+
+
+async def test_async_close_cover_consumes_pending_flag_when_the_takeover_write_fails(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors
+    test_async_open_cover_consumes_pending_flag_when_the_takeover_write_fails.
+    """
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=False)
+    api.transmit_block_reason = "disconnected"  # stable code, see api.py
+    cover = _build_cover(hass, api)
+    cover._async_cancel_position_tracking = AsyncMock()  # type: ignore[method-assign]
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+
+    fake_task = MagicMock()
+    fake_task.done.return_value = False
+    cover._position_update_task = fake_task
+    cover._attr_is_opening = True
+    cover._move_start_time = 1234.5
+    cover._move_start_position = 27
+    cover._last_known_move_start_position = 0
+    cover._move_start_report_pending = True
+
+    with pytest.raises(HomeAssistantError):
+        await cover.async_close_cover()
+
+    assert cover._move_start_report_pending is False
+
+
+async def test_set_cover_position_keeps_a_newer_targets_own_target(
+    hass: HomeAssistant, connected_api: SchellenbergUsbApi
+) -> None:
+    """Regression (N1, found in review): a second set_cover_position()
+    call's own target must survive even though the first call's own
+    open command gets cancelled - by the second call's own
+    cancel_pending_move(), run unconditionally at its own entry (K1) -
+    before it ever reaches the stick.
+
+    Previously, the first call's own failure branch (reached once K1
+    made control_blind_with_retry() raise MoveCancelled for it) treated
+    that cancellation exactly like a genuine send failure: since it was
+    called with _preserve_target=True, it unconditionally cleared
+    self._target_position - which by then already belonged to the
+    second, still-live call - so the second call went on to send its
+    open command with no target at all and ran all the way to the
+    physical 100% endstop instead of stopping at 60%. Uses the real
+    connected_api, not a MagicMock, so the actual shared _move_lock and
+    cancel_pending_move()/_move_cancel_requested bookkeeping are
+    exercised rather than a mocked control_blind_with_retry() that could
+    never reproduce this race in the first place.
+    """
+    cover = _build_cover(hass, connected_api, device_id="AAAAAA", device_enum="10")
+    cover._attr_current_cover_position = 20
+    # Stands in for another blind's own move/stop still occupying the
+    # lock - both set_cover_position() calls below must genuinely queue.
+    await connected_api._move_lock.acquire()
+
+    task_first = asyncio.ensure_future(
+        cover.async_set_cover_position(**{ATTR_POSITION: 60})
+    )
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task_first.done()
+    assert written(connected_api) == []
+    assert cover._target_position == 60
+
+    # A second, different target arrives for the same cover while the
+    # first call is still only queued for the lock - the reproduction
+    # from review (N1): a slider moved twice in quick succession.
+    task_second = asyncio.ensure_future(
+        cover.async_set_cover_position(**{ATTR_POSITION: 80})
+    )
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert cover._target_position == 80
+
+    connected_api._move_lock.release()
+    await asyncio.wait_for(task_first, timeout=1)
+
+    # The first call's own write was cancelled before it ever reached
+    # the stick and raised nothing - its own target-clearing failure
+    # branch must never have run at all.
+    assert cover._target_position == 80
+
+    for _ in range(5):
+        await asyncio.sleep(0)
+    # Exactly one write reached the stick (the second call's own open) -
+    # the first call's own cancellation never sent anything of its own.
+    assert len(written(connected_api)) == 1
+    connected_api._handle_message("t1")
+    await asyncio.wait_for(task_second, timeout=1)
+    assert cover._target_position == 80
+
+
+async def test_async_open_cover_does_not_raise_after_a_stop_won_the_lock_race(
+    hass: HomeAssistant, connected_api: SchellenbergUsbApi
+) -> None:
+    """Regression (N1/N3/N7, found in review), for the individual-cover
+    entry point - mirrors test_group_cover_open_does_not_send_after_a_
+    stop_won_the_lock_race above, which covers the identical fix for
+    SchellenbergGroupCover.
+
+    No HomeAssistantError expected, and self._attr_is_opening/_attr_
+    current_cover_position left untouched: control_blind_with_retry()
+    raises MoveCancelled for exactly this case (a newer call's own
+    cancel_pending_move(), or a stop, landing while this call is still
+    only queued for the lock), and this class's own async_open_cover()
+    now catches it and returns quietly rather than reusing its genuine-
+    failure handling (which would otherwise clear the optimistic
+    direction/position state this call itself just set up) for an abort
+    nothing about this call itself caused. Uses the real connected_api,
+    not a MagicMock, so the actual shared _move_lock is exercised rather
+    than a mocked control_blind_with_retry() that could never reproduce
+    this race in the first place.
+    """
+    cover = _build_cover(hass, connected_api, device_id="AAAAAA", device_enum="10")
+    cover._attr_current_cover_position = 20
+    # Stands in for another blind's own move/stop still occupying the
+    # lock - this cover's own acquire() below must genuinely queue.
+    await connected_api._move_lock.acquire()
+
+    task = asyncio.ensure_future(cover.async_open_cover())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task.done()
+    assert written(connected_api) == []
+
+    # Registers this exact identity's own cancellation - what a stop's
+    # own control_blind_stop()/cancel_pending_move() would do - while
+    # this call is still only queued for the lock.
+    connected_api.cancel_pending_move("AAAAAA", "10")
+
+    # The lock becomes free, as it would the instant that stop's own call
+    # released it, with nobody else left queued ahead of this cover.
+    connected_api._move_lock.release()
+
+    await asyncio.wait_for(task, timeout=1)
+    assert written(connected_api) == []
+
+
+async def test_async_stop_cover_shows_live_position_for_a_reversal_still_queued(
+    hass: HomeAssistant,
+    connected_api: SchellenbergUsbApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression (A1/N4, found in review): a stop landing on a direction
+    reversal that is still only queued for the lock - its own write has
+    not gone out yet - must show the live position, not the PREVIOUS,
+    still-genuinely-running move's own stale start now mislabeled under
+    the new direction.
+
+    Before this fix, async_stop_cover()'s own distinguishing condition
+    (self._move_start_time is not None - see W1's own fix) was falsely
+    satisfied here too: the queued close call's own optimistic
+    self._attr_is_closing = True ran immediately, long before its own
+    write, but self._move_start_time still belonged to the earlier,
+    still-live opening move - so a stop landing here showed that
+    opening move's own start, now mislabeled as a closing move's start,
+    instead of the live position. Fixed in _async_open_cover_body()/
+    _async_close_cover_body() (see their own docstrings): a genuinely
+    new move now snapshots the live position and clears self._move_
+    start_time/_move_start_position before flipping the direction
+    flags, so this condition correctly reads the reversal as not yet
+    started. Uses the real connected_api (not a MagicMock) so the
+    actual shared _move_lock queues the reversal for real, exactly as
+    review's own reproduction required.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    cover = _build_cover(
+        hass,
+        connected_api,
+        device_id="AAAAAA",
+        device_enum="10",
+        device_data={CONF_OPEN_TIME: 20.0, CONF_CLOSE_TIME: 20.0},
+    )
+    cover._attr_is_opening = True
+    cover._attr_current_cover_position = 20
+    cover._move_start_time = clock()
+    cover._move_start_position = 20
+    cover._last_known_move_start_position = 20
+
+    clock.advance(3.6)  # 18% of the 20s open travel time: 20 + 18 -> 38
+    # Stands in for another blind's own move/stop still occupying the
+    # lock - the reversal below must genuinely queue rather than send.
+    await connected_api._move_lock.acquire()
+
+    task = asyncio.ensure_future(cover.async_close_cover())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task.done()
+    assert written(connected_api) == []
+    # The reversal's own early setup already ran while only queued: the
+    # live position was snapshotted and the previous move's own start
+    # fields cleared before self._attr_is_closing flipped to True.
+    assert cover._attr_is_closing is True
+    assert cover._attr_current_cover_position == 38
+    assert cover._move_start_time is None
+
+    # The stop is started while the lock is still held externally too, so
+    # it registers as a genuine _PriorityLock priority waiter alongside
+    # the close call's own ordinary one - exactly like a real stop
+    # pressed while a reversal is still only queued (K1's own mechanism,
+    # which this test relies on to serve the stop first).
+    stop_task = asyncio.ensure_future(cover.async_stop_cover())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not stop_task.done()
+    connected_api._move_lock.release()
+    await _run_until(lambda: len(written(connected_api)) == 1)
+    connected_api._handle_message("t1")  # the stop is accepted
+    await asyncio.wait_for(stop_task, timeout=1)
+
+    assert cover._attr_current_cover_position == 38
+
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
 async def test_async_stop_cover_sends_stop_via_control_blind_stop(
     hass: HomeAssistant,
 ) -> None:
@@ -1468,9 +1729,9 @@ async def test_async_stop_cover_reports_the_move_start_as_previous_position(
     single most recent record per device, and the live loop's own
     elapsed-time ticks had already overwritten it well before this stop
     even landed) needed its own, separate fix here too. previous_position
-    now reads self._move_start_position - where this move actually began -
-    instead of the live estimate's own last tick taken just before this
-    same call's own _update_position() recomputes it.
+    now reads self._last_known_move_start_position - where this move
+    actually began - instead of the live estimate's own last tick taken
+    just before this same call's own _update_position() recomputes it.
     """
     clock = _FakeClock(1_000.0)
     monkeypatch.setattr(time, "monotonic", clock)
@@ -1481,6 +1742,8 @@ async def test_async_stop_cover_reports_the_move_start_as_previous_position(
     cover._attr_current_cover_position = 83
     cover._move_start_time = clock()
     cover._move_start_position = 100
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = True
 
     clock.advance(3.3)  # 16.5% of the 20s close travel time: 100 - 16.5 -> 83
     await cover.async_stop_cover()
@@ -1566,6 +1829,149 @@ async def test_async_stop_cover_falls_back_to_stop_label_when_idle(
         confirmed_since_restart=cover._position_confirmed_since_restart,
         status="estimated",
     )
+
+
+async def test_async_stop_cover_reports_stop_not_opening_for_a_queued_unstarted_call(
+    hass: HomeAssistant,
+) -> None:
+    """Regression (R1, found in a later review round): a stop landing on
+    a newer open/close call that is still only queued for the lock -
+    its own write has not gone out yet - must report direction="stop",
+    not "opening"/"closing", to diagnostics.
+
+    was_opening_before_stop/was_closing_before_stop alone can be True
+    here with no real motor movement ever having started: a newer
+    async_open_cover()/async_close_cover() call sets self._attr_is_
+    opening/is_closing optimistically before its own write (see that
+    method's own docstring). previous_position already correctly fell
+    back to the live, unchanged position for exactly this case (see
+    test_async_stop_cover_reports_opening_as_the_executed_direction's
+    sibling tests above) by also requiring self._move_start_time is not
+    None - executed_direction used to skip that same check, so it still
+    reported "opening" even though nothing had actually executed.
+    """
+    api = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api)
+    cover._attr_is_opening = True
+    cover._attr_current_cover_position = 50
+    cover._move_start_time = None
+    cover._move_start_position = None
+
+    await cover.async_stop_cover()
+
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        cover._command_enum,
+        source=cover._position_update_source,
+        direction="stop",
+        previous_position=50,
+        new_position=50,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=cover._position_confirmed_since_restart,
+        status="estimated",
+    )
+
+
+async def test_async_stop_cover_on_idle_cover_after_a_real_concluded_move_shows_live(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end regression, found in a second round of review ("Stopp
+    auf stehendem Rollladen" showing e.g. "100->49" instead of "49->49"):
+    once a real move has actually concluded - via async_close_cover()'s
+    own real move-start bookkeeping and a real STOPPED echo's own real
+    conclusion, neither one hand-poked here - a later stop pressed on the
+    now genuinely idle cover must report the live, resting position as
+    both "previous" and "new", not the earlier move's own, by-now-stale
+    start. Exercises the actual code paths that set and consume
+    self._last_known_move_start_position/self._move_start_report_pending
+    (see each one's own comment in __init__), rather than assigning
+    either field directly - the mutation-testing gap found in review,
+    where the existing suite could not tell the real bookkeeping apart
+    from a test that only ever pokes the field it is meant to protect.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=True)
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 100
+
+    # A real move, started the real way.
+    await cover.async_close_cover()
+    assert cover._last_known_move_start_position == 100
+    assert cover._move_start_report_pending is True
+
+    # That same move concludes for real, partway through, via a genuine
+    # STOPPED echo - exactly like test_handle_event_stopped_uses_the_
+    # move_start_position_as_previous above, but reached by actually
+    # driving async_close_cover() first rather than hand-setting
+    # _move_start_position/_last_known_move_start_position to start from.
+    clock.advance(10.2)  # just over half of the 20s close travel time
+    cover._handle_event(EVENT_STOPPED)
+    assert cover._move_start_report_pending is False
+    live_position_at_conclusion = cover._attr_current_cover_position
+    api.record_position_update.reset_mock()
+
+    # Later, with nothing in progress, a second stop is pressed on the
+    # now genuinely idle cover.
+    await cover.async_stop_cover()
+
+    assert live_position_at_conclusion != 100  # sanity: a real move happened
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        cover._command_enum,
+        source=cover._position_update_source,
+        direction="stop",
+        previous_position=live_position_at_conclusion,
+        new_position=live_position_at_conclusion,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=cover._position_confirmed_since_restart,
+        status="estimated",
+    )
+
+
+async def test_async_stop_cover_then_real_stopped_echo_both_report_the_move_start(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end regression for K1 (found in review): async_stop_cover()'s
+    own report is optimistic, sent before the motor's own STOPPED echo for
+    the same stop arrives - the common case for an echo-capable motor.
+    Before this fix, async_stop_cover() consumed self._move_start_report_
+    pending immediately, so the real echo that follows shortly after fell
+    back to the live position, overwriting the one diagnostics slot back
+    to "previous == new" - exactly the bug v1.12.2 set out to fix. Both
+    reports must now show the real move start; exercises the actual
+    async_close_cover()/async_stop_cover()/_handle_event() call paths
+    rather than hand-poking the fields they are meant to protect.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=True)
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._start_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 100
+
+    await cover.async_close_cover()
+    clock.advance(3.3)  # 16.5% of the 20s close travel time: 100 - 16.5 -> 83
+
+    await cover.async_stop_cover()
+    _, stop_kwargs = api.record_position_update.call_args
+    assert stop_kwargs["previous_position"] == 100
+    assert cover._move_start_report_pending is True
+
+    api.record_position_update.reset_mock()
+    cover._handle_event(EVENT_STOPPED)
+    _, echo_kwargs = api.record_position_update.call_args
+    assert echo_kwargs["previous_position"] == 100
+    assert echo_kwargs["new_position"] == cover._attr_current_cover_position
+    assert cover._move_start_report_pending is False
 
 
 async def test_async_stop_cover_snaps_a_near_zero_targetless_close_to_zero(
@@ -2192,6 +2598,55 @@ async def test_position_loop_stops_at_a_partial_target(
     assert cover._attr_is_closing is False
 
 
+async def test_position_loop_partial_target_reports_the_move_start_as_previous(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: the same "previous == new" diagnostics gap already
+    fixed for _apply_decoded_event()'s own STOPPED branch and
+    async_stop_cover() also applied here - previous_position_at_target,
+    captured from the live, already-converged self._attr_current_cover_
+    position right as the target is reached, is what the one visible
+    diagnostics entry used to show as "previous", even after a long,
+    genuine move. previous_position now reads self._last_known_move_
+    start_position (where this move actually began) instead.
+
+    self._move_start_report_pending is deliberately left True afterward
+    (found in review, K1): this branch's own control_blind_stop() above
+    is an optimistic report, sent before any motor STOPPED echo for the
+    same stop arrives - consuming the flag here would make that later,
+    more authoritative echo fall back to the live position instead of
+    re-confirming the same start.
+    """
+
+    async def instant_sleep(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", instant_sleep)
+    api = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_cover(hass, api)
+    monkeypatch.setattr(
+        cover,
+        "_update_position",
+        lambda: setattr(cover, "_attr_current_cover_position", 40),
+    )
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 50
+    cover._target_position = 40
+    cover._last_known_move_start_position = 83
+    cover._move_start_report_pending = True
+
+    await cover._async_position_update_loop()
+
+    api.record_position_update.assert_called_once()
+    _, update_kwargs = api.record_position_update.call_args
+    assert update_kwargs["previous_position"] == 83
+    # Left pending - see this test's own docstring (K1) - so a later
+    # STOPPED echo for this same stop can still re-confirm the start.
+    assert cover._move_start_report_pending is True
+    assert update_kwargs["new_position"] == 40
+
+
 async def test_position_loop_retries_auto_stop_when_the_write_fails(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2334,6 +2789,8 @@ async def test_position_loop_backstop_reports_unknown_after_prolonged_unconfirme
     cover._target_position = 40
     cover._move_start_time = clock()
     cover._move_start_position = 50
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = True
 
     await cover._async_position_update_loop()
 
@@ -2350,6 +2807,10 @@ async def test_position_loop_backstop_reports_unknown_after_prolonged_unconfirme
     assert cover._move_start_position is None
     assert cover._target_position is None
     assert cover._pending_auto_stop_since is None
+    # Consumed like any other unconfirmed conclusion (found in review,
+    # W3/mutation testing) - a later, unrelated report must not show this
+    # abandoned move's own stale start.
+    assert cover._move_start_report_pending is False
     assert any("still unconfirmed" in record.message for record in caplog.records)
 
 
@@ -2573,6 +3034,8 @@ async def test_position_loop_times_out_after_the_outer_budget_is_exhausted(
     cover._target_position = None
     cover._move_start_time = clock()
     cover._move_start_position = 50
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = True
     # Set to prove this outer timeout's own cleanup clears it too - unlike
     # the narrower auto-stop backstop above, this can fire mid-full-travel-
     # resync as well as mid-auto-stop, so it has to clean up after either.
@@ -2594,6 +3057,10 @@ async def test_position_loop_times_out_after_the_outer_budget_is_exhausted(
     assert cover._pending_auto_stop_target is None
     assert cover._full_travel_resync_direction is None
     assert cover._position_source_kind == "unconfirmed - position update loop timed out"
+    # Consumed like any other unconfirmed conclusion (found in review,
+    # W3/mutation testing) - a later, unrelated report must not show this
+    # abandoned move's own stale start.
+    assert cover._move_start_report_pending is False
     assert any("still running after" in record.message for record in caplog.records)
 
 
@@ -3026,6 +3493,8 @@ async def test_position_loop_set_position_endstop_also_confirms_full_travel(
     cover._attr_current_cover_position = 5
     cover._target_position = 0
     cover._move_start_position = 100
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = True
     # Set right after a Home Assistant restart, exactly like
     # async_close_cover's own logic - see _waiting_for_full_travel_resync's
     # own tests above for what this gates.
@@ -3035,6 +3504,11 @@ async def test_position_loop_set_position_endstop_also_confirms_full_travel(
 
     assert cover._position_confirmed_since_restart is True
     assert cover._full_travel_resync_direction is None
+    assert cover._move_start_report_pending is False
+    # Found in review: _confirm_full_travel_resync() must not keep
+    # crediting whatever started the move for its own elapsed-time
+    # conclusion.
+    assert cover._position_source_kind == "time estimate"
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
         cover._command_enum,
@@ -3152,6 +3626,10 @@ async def test_set_cover_position_to_an_endstop_confirms_position_after_a_restar
     assert cover._attr_current_cover_position == 0
     assert cover._position_confirmed_since_restart is True
     assert cover._attr_is_closing is False
+    # Found in review: the explicit-target-reached branch must not keep
+    # crediting the set_cover_position() call itself for this later,
+    # independent, loop-determined conclusion.
+    assert cover._position_source_kind == "time estimate"
 
 
 async def test_set_cover_position_to_an_endstop_also_confirms_when_opening(
@@ -3198,6 +3676,8 @@ async def test_set_cover_position_to_an_endstop_also_confirms_when_opening(
     assert cover._attr_current_cover_position == 100
     assert cover._position_confirmed_since_restart is True
     assert cover._attr_is_opening is False
+    # Mirrors the closing-side test's own identical assertion above.
+    assert cover._position_source_kind == "time estimate"
 
 
 # ---------------------------------------------------------------------------
@@ -3506,6 +3986,16 @@ async def test_position_loop_detects_fully_closed_by_elapsed_time_alone(
     assert cover._attr_current_cover_position == 0
     assert cover._attr_is_closed is True
     assert cover._attr_is_closing is False
+    # Untested flag-reset site found in review (T2): the normal (not
+    # guessed/toggled) full-travel-to-endstop branch must clear these
+    # too, the same as every other move conclusion.
+    assert cover._move_start_time is None
+    assert cover._move_start_position is None
+    # Found in review: this conclusion is the tracking loop's own
+    # elapsed-time determination, not a fresh command or device echo -
+    # must not keep crediting whatever started the move (here, nothing
+    # at all, since _position_source_kind was never set by this test).
+    assert cover._position_source_kind == "time estimate"
     # Reaching 0/100 by elapsed time alone relies on the motor's own
     # end-stop, same as an explicit target of exactly 0/100 - no active
     # stop command is sent for either.
@@ -3536,6 +4026,12 @@ async def test_position_loop_detects_fully_open_by_elapsed_time_alone(
     assert cover._attr_current_cover_position == 100
     assert cover._attr_is_closed is False
     assert cover._attr_is_opening is False
+    # Untested flag-reset site found in review (T2): mirrors the closing
+    # case above, for the opening->100 branch.
+    assert cover._move_start_time is None
+    assert cover._move_start_position is None
+    # Mirrors the closing->0 branch's own identical assertion above.
+    assert cover._position_source_kind == "time estimate"
     api.control_blind.assert_not_awaited()
 
 
@@ -3567,6 +4063,8 @@ async def test_position_loop_reaching_zero_while_guessed_falls_back_to_unknown(
     cover._attr_current_cover_position = 100
     cover._move_start_time = clock()
     cover._move_start_position = 100
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = True
     cover._target_position = None
 
     await cover._async_position_update_loop()
@@ -3575,6 +4073,16 @@ async def test_position_loop_reaching_zero_while_guessed_falls_back_to_unknown(
     assert cover._attr_is_closed is None
     assert cover._attr_is_closing is False
     assert cover._position_tracking_is_guessed is False
+    # Consumed like any other unconfirmed conclusion (found in review,
+    # W3/mutation testing) - a later, unrelated report must not show this
+    # never-confirmed move's own stale start.
+    assert cover._move_start_report_pending is False
+    # Found in review: mirrors the status string, the same self-labelling
+    # convention "unconfirmed - backstop exhausted"/"unconfirmed -
+    # position update loop timed out" already use - was missing here, so
+    # the diagnostics "Quelle" field kept crediting whatever started the
+    # move for a guess nothing ever actually confirmed.
+    assert cover._position_source_kind == "unconfirmed - direction toggled"
     cover._persist_last_confirmed_position.assert_not_called()
 
 
@@ -3602,6 +4110,8 @@ async def test_position_loop_reaching_full_open_while_guessed_falls_back_to_unkn
     cover._attr_current_cover_position = 0
     cover._move_start_time = clock()
     cover._move_start_position = 0
+    cover._last_known_move_start_position = 0
+    cover._move_start_report_pending = True
     cover._target_position = None
 
     await cover._async_position_update_loop()
@@ -3610,6 +4120,12 @@ async def test_position_loop_reaching_full_open_while_guessed_falls_back_to_unkn
     assert cover._attr_is_closed is None
     assert cover._attr_is_opening is False
     assert cover._position_tracking_is_guessed is False
+    # Consumed like any other unconfirmed conclusion (found in review,
+    # W3/mutation testing) - a later, unrelated report must not show this
+    # never-confirmed move's own stale start.
+    assert cover._move_start_report_pending is False
+    # Mirrors the closing->0 branch's own identical assertion above.
+    assert cover._position_source_kind == "unconfirmed - direction toggled"
     cover._persist_last_confirmed_position.assert_not_called()
 
 
@@ -3881,10 +4397,11 @@ async def test_handle_event_stopped_uses_the_move_start_position_as_previous(
     never diverges _attr_current_cover_position from _move_start_position
     in the first place and so could not have caught this.
 
-    Now reads self._move_start_position instead - set once when the move
-    actually began and left untouched by every intermediate tick since -
-    so the one visible entry spans the whole move instead of just its
-    last, already-settled instant.
+    Now reads self._last_known_move_start_position instead - set once
+    when the move actually began and - unlike self._move_start_position
+    itself - never cleared again once the move concludes - so the one
+    visible entry spans the whole move instead of just its last,
+    already-settled instant.
 
     Also asserts direction="closing" rather than the old hardcoded "stop" -
     a second, unrelated fix reported against the same screenshot (see
@@ -3905,6 +4422,8 @@ async def test_handle_event_stopped_uses_the_move_start_position_as_previous(
     cover._attr_current_cover_position = 83
     cover._move_start_time = clock()
     cover._move_start_position = 100
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = True
     cover._target_position = None  # a remote/electric strap-winder-driven move
 
     clock.advance(3.3)  # 16.5% of the 20s close travel time: 100 - 16.5 -> 83
@@ -4119,6 +4638,38 @@ async def test_handle_event_stopped_cancels_any_pending_move_for_this_device(
     )
 
 
+async def test_handle_event_stopped_does_not_cancel_a_command_already_in_flight(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (N2, found in review): a STOPPED echo must not cancel a
+    brand new command for this same device that is already in flight
+    (self._command_in_flight) when this echo lands.
+
+    Unlike async_stop_cover()'s own identical-looking first line, this
+    STOPPED echo is only ever a late confirmation of an OLDER stop
+    already concluded - never a new stop request of its own - so while a
+    new command for this same device is already running (measured in
+    review at 1.6-1.7s after its own stop in this integration's own real
+    logs), this echo cannot be confirming it and must not cancel it
+    either. Mirrors test_handle_event_stopped_cancels_any_pending_move_
+    for_this_device above, which covers the opposite (not in flight) case.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_OPEN_TIME: 20.0})
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_opening = True
+    cover._attr_current_cover_position = 20
+    cover._move_start_time = clock()
+    cover._move_start_position = 20
+    cover._command_in_flight = True
+
+    cover._handle_event(EVENT_STOPPED)
+
+    api.cancel_pending_move.assert_not_called()
+
+
 async def test_handle_event_stopped_snaps_a_near_zero_targetless_close_to_zero(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4323,6 +4874,8 @@ async def test_handle_event_stopped_while_guessed_falls_back_to_unknown(
     cover._attr_current_cover_position = 42
     cover._move_start_time = clock()
     cover._move_start_position = 42
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = True
     cover._target_position = None
 
     clock.advance(19.6)  # 98% of the 20s close travel time: would
@@ -4334,6 +4887,10 @@ async def test_handle_event_stopped_while_guessed_falls_back_to_unknown(
     assert cover._attr_is_opening is False
     assert cover._attr_is_closing is False
     assert cover._position_tracking_is_guessed is False
+    # Consumed like any other unconfirmed conclusion (found in review,
+    # W3/mutation testing) - else a later, unrelated report would still
+    # show this never-confirmed move's own stale start.
+    assert cover._move_start_report_pending is False
     cover._persist_last_confirmed_position.assert_not_called()
     api.record_position_update.assert_called_once_with(
         cover._command_device_id,
@@ -4346,6 +4903,132 @@ async def test_handle_event_stopped_while_guessed_falls_back_to_unknown(
         confirmed_since_restart=True,
         status="unconfirmed - direction toggled",
     )
+
+
+async def test_handle_event_stopped_skips_a_redundant_repeat_confirmation(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for a real-world log: a remote resending its own STOP
+    frame for as long as its button stays held (or the primary identity's
+    own delayed echo of a stop a secondary identity already confirmed)
+    kept overwriting the one visible diagnostics record with a content-
+    free "previous == new" copy of itself, hiding the real, already-
+    correctly-reported "100 -> 84" transition behind whichever repeat
+    happened to land last.
+
+    The first STOPPED genuinely confirms the move (previous_position taken
+    from self._last_known_move_start_position, same as test_handle_event_
+    stopped_while_guessed_falls_back_to_unknown's own setup) and must
+    still record normally. A second, repeated STOPPED landing afterwards,
+    with nothing having moved since, must not record again - contrast
+    test_handle_event_stopped_mid_travel_does_not_persist_as_confirmed
+    above, where a single STOPPED still always records, just without
+    persisting durably.
+    """
+    clock = _FakeClock(1_000.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_closing = True
+    cover._attr_current_cover_position = 84
+    cover._move_start_time = clock()
+    cover._move_start_position = 84
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = True
+    cover._target_position = None  # a remote-driven, untargeted close
+
+    cover._handle_event(EVENT_STOPPED)
+
+    assert cover._attr_current_cover_position == 84
+    assert cover._move_start_report_pending is False
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        cover._command_enum,
+        source=cover._position_update_source,
+        direction="closing",
+        previous_position=100,
+        new_position=84,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=True,
+        status="confirmed",
+    )
+
+    # The remote's own repeated STOP frame, same device/enum, nothing
+    # having moved in between - exactly as seen in the real log this
+    # guards against.
+    api.record_position_update.reset_mock()
+    cover._handle_event(EVENT_STOPPED)
+
+    assert cover._attr_current_cover_position == 84
+    api.record_position_update.assert_not_called()
+
+
+async def test_handle_event_stopped_still_shows_the_real_start_after_a_loop_conclusion(
+    hass: HomeAssistant,
+) -> None:
+    """The documented "Known remaining gap" (2): a plain, un-commanded
+    open/close reaching its endstop by elapsed time alone - no device
+    confirmation yet, just the position-tracking loop's own estimate -
+    followed later by this same move's first genuine device echo, must
+    still show the real "100 -> 84" transition, not a content-free
+    "84 -> 84" copy and not be silently skipped either.
+
+    Before this fix, self._position_source_kind was not part of
+    move_conclusion_already_reported's own condition, so a loop-only
+    conclusion (self._position_source_kind == "time estimate", set by
+    _async_position_update_loop()'s own fix for the stale-source-label
+    bug) looked exactly like an already-DEVICE-confirmed one: this STOPPED
+    would have been wrongly treated as a redundant repeat (either skipped
+    outright, or - worse - recorded with previous_position already
+    collapsed to the live position instead of the move's real start).
+
+    Setup mirrors what the loop's own target/endstop-reached branches
+    leave behind once they conclude a move on their own: tracking already
+    stopped (self._move_start_time is None), self._move_start_report_
+    pending already consumed (False), but self._position_source_kind left
+    at "time estimate" rather than a device confirmation kind -
+    contrast test_handle_event_stopped_skips_a_redundant_repeat_
+    confirmation above, where the *first* STOPPED call itself is what
+    sets self._position_source_kind to a device kind before the second,
+    truly redundant one arrives.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api, device_data={CONF_CLOSE_TIME: 20.0})
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._persist_last_confirmed_position = MagicMock()  # type: ignore[method-assign]
+    cover._attr_is_closing = False  # already cleared by the loop's own conclusion
+    cover._attr_current_cover_position = 84
+    cover._move_start_time = None  # tracking already ended, same reason
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = False  # consumed by the loop, not a device
+    cover._position_source_kind = "time estimate"
+    cover._target_position = None
+
+    cover._handle_event(EVENT_STOPPED)
+
+    assert cover._attr_current_cover_position == 84
+    api.record_position_update.assert_called_once_with(
+        cover._command_device_id,
+        cover._command_enum,
+        source=cover._position_update_source,
+        direction="stop",
+        previous_position=100,
+        new_position=84,
+        position_source=cover._position_source_kind,
+        confirmed_since_restart=True,
+        status="confirmed",
+    )
+
+    # A genuinely redundant SECOND device confirmation afterward (self.
+    # _position_source_kind is now "primary status", set by the STOPPED
+    # above) must still be skipped exactly like the already-shipped case.
+    api.record_position_update.reset_mock()
+    cover._handle_event(EVENT_STOPPED)
+
+    assert cover._attr_current_cover_position == 84
+    api.record_position_update.assert_not_called()
 
 
 async def test_handle_event_stopped_logs_the_recalculated_position(
@@ -5314,6 +5997,135 @@ async def test_handle_motor_position_applies_a_new_confirmed_position(
     _, update_kwargs = api.record_position_update.call_args
     assert update_kwargs["status"] == "confirmed via sl frame"
     assert update_kwargs["position_source"] == "motor report"
+
+
+async def test_handle_motor_position_reports_the_move_start_as_previous(
+    hass: HomeAssistant,
+) -> None:
+    """Regression: a motor's own "sl" report, arriving as the FIRST real
+    confirmation of a move's conclusion. self._move_start_time is
+    already None (and self._move_start_position already cleared) by the
+    time this runs, e.g. because async_stop_cover() or the intermediate-
+    target branch already sent its own optimistic report for the same
+    stop and deliberately left self._move_start_report_pending True for
+    this very confirmation (see each one's own docstring, K1) - a
+    legitimate, expected ordering for an echo-capable motor, not just a
+    synthetic precondition. self._last_known_move_start_position - never
+    cleared at move conclusion, unlike self._move_start_position itself
+    - survives this and is read instead.
+
+    Contrast test_handle_motor_position_falls_back_to_live_when_already_
+    reported below: once something else has already reported this same
+    move's conclusion, a further report - this delayed "sl" confirming
+    the same move a second time, or a genuinely stray later one - no
+    longer gets the stale field; see self._move_start_report_pending's
+    own comment in __init__ for why.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    # Mimics the state right after a plain full-travel-to-endstop branch
+    # already concluded this same move: _move_start_time/_move_start_
+    # position are already cleared, but _last_known_move_start_position -
+    # set when the move actually began, at 100% - is not, and nothing has
+    # reported this move's conclusion to diagnostics yet.
+    cover._attr_current_cover_position = 0
+    cover._move_start_time = None
+    cover._move_start_position = None
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = True
+    cover._position_source_kind = "estimated from full travel"
+
+    cover._handle_motor_position(100, "00")  # motor scale: 100 -> HA scale: 0
+
+    api.record_position_update.assert_called_once()
+    _, update_kwargs = api.record_position_update.call_args
+    assert update_kwargs["previous_position"] == 100
+    assert update_kwargs["new_position"] == 0
+    assert cover._move_start_report_pending is False
+
+
+async def test_handle_motor_position_falls_back_to_live_when_already_reported(
+    hass: HomeAssistant,
+) -> None:
+    """Regression, found in a second round of review: without
+    self._move_start_report_pending, a motor's own "sl" report arriving
+    once some OTHER path (a plain full-travel branch, a STOPPED echo, a
+    manual stop) has already reported this same move's conclusion - or a
+    motor resending its own "sl" frame long afterward, with no new move
+    behind it at all - kept re-showing that move's own, now-stale start
+    as "previous" instead of the stationary cover's own position for
+    both previous and new. self._last_known_move_start_position is
+    itself never cleared, so only self._move_start_report_pending (see
+    its own comment in __init__) tells this method whether it is really
+    the first to report this move's conclusion.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 0
+    cover._move_start_time = None
+    cover._move_start_position = None
+    # Set when the move began, at 100% - but already reported by some
+    # other path (_move_start_report_pending already False), exactly as
+    # every real conclusion site leaves it once it has run.
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = False
+    cover._position_source_kind = "estimated from full travel"
+
+    cover._handle_motor_position(100, "00")  # motor scale: 100 -> HA scale: 0
+
+    api.record_position_update.assert_called_once()
+    _, update_kwargs = api.record_position_update.call_args
+    assert update_kwargs["previous_position"] == 0
+    assert update_kwargs["new_position"] == 0
+
+
+async def test_handle_motor_position_skips_redundant_confirmation_after_stopped(
+    hass: HomeAssistant,
+) -> None:
+    """The other half of the real-log gap test_handle_event_stopped_
+    skips_a_redundant_repeat_confirmation fixes for STOPPED's own
+    repeats: a delayed "sl" motor-position report arriving after a
+    primary/secondary identity's STOPPED already confirmed this exact
+    move's conclusion must not clobber that still-accurate diagnostics
+    record with a content-free "previous == new" copy of itself either -
+    found by a review agent auditing that fix, which only covered
+    _apply_decoded_event()'s own STOPPED branch, not this entirely
+    separate method.
+
+    Unlike test_handle_motor_position_falls_back_to_live_when_already_
+    reported above (self._position_source_kind == "estimated from full
+    travel", a position-tracking-loop conclusion with no device
+    confirmation yet - still recorded so the switch to a confirmed
+    source stays visible), self._position_source_kind here is
+    "primary status"/"secondary identity activity" - a genuine device
+    STOP confirmation _handle_event()/_handle_secondary_activity() just
+    set - so this report adds no new information and must be skipped.
+    """
+    api = MagicMock()
+    cover = _build_cover(hass, api)
+    cover._stop_position_tracking = MagicMock()  # type: ignore[method-assign]
+    cover._attr_current_cover_position = 84
+    cover._move_start_time = None
+    cover._move_start_position = None
+    cover._last_known_move_start_position = 100
+    cover._move_start_report_pending = False
+    cover._position_source_kind = "primary status"
+
+    # A resend of the same already-confirmed stop: skipped entirely.
+    cover._handle_motor_position(16, "00")  # motor scale: 16 -> HA scale: 84
+
+    assert cover._attr_current_cover_position == 84
+    api.record_position_update.assert_not_called()
+
+    # A motor report for a genuinely different position must still
+    # record normally - this guard only ever suppresses a no-op repeat.
+    cover._position_source_kind = "secondary identity activity"
+    cover._handle_motor_position(20, "00")  # motor scale: 20 -> HA scale: 80
+
+    assert cover._attr_current_cover_position == 80
+    api.record_position_update.assert_called_once()
 
 
 async def test_handle_motor_position_ignores_reports_while_the_motor_is_moving(
@@ -6756,12 +7568,14 @@ async def test_will_remove_from_hass_cancels_this_devices_in_flight_move(
 # ---------------------------------------------------------------------------
 # SchellenbergGroupCover (GimpArm/schellenberg_usb#117): a group cover sends
 # exactly one frame per action to its shared identity, through api.control_
-# blind() directly - never control_blind_with_retry()/control_blind_stop()'s
-# own retry/resend machinery, and never touching any member cover's own
-# tracked position (that still only ever changes through that member's own
-# SchellenbergCover instance, via the group-key-frame recognition api.py/
-# this file's own test_real_group_key_frame_on_primary_identity_drives_
-# full_tracking above already covers independently).
+# blind_with_retry()/control_blind_stop() with resends disabled (move_resends=
+# 0/stop_resends=0) - not the plain, unlocked control_blind(), and not
+# control_blind_exclusive() either (tried first, then found insufficient -
+# see SchellenbergGroupCover's own class docstring) - and never touching any
+# member cover's own tracked position (that still only ever changes through
+# that member's own SchellenbergCover instance, via the group-key-frame
+# recognition api.py/this file's own test_real_group_key_frame_on_primary_
+# identity_drives_full_tracking above already covers independently).
 # ---------------------------------------------------------------------------
 
 
@@ -6778,35 +7592,83 @@ def _build_group_cover(hass: HomeAssistant, api: Any) -> SchellenbergGroupCover:
     return cover
 
 
-async def test_group_cover_open_sends_one_up_frame_via_control_blind(
+async def test_group_cover_open_cancels_pending_then_sends_via_control_blind_with_retry(
     hass: HomeAssistant,
 ) -> None:
+    """Goes through cancel_pending_move() then control_blind_with_retry() -
+    not the plain, unlocked control_blind() this class used to call
+    directly, and not control_blind_exclusive() either (tried first, then
+    found insufficient - see SchellenbergGroupCover's own class docstring
+    for why) - traced from a real installation where a group write could
+    collide on the wire with another blind on the same hub's own
+    individual move or stop still in flight.
+
+    move_resends=0 is asserted explicitly here too - regression, found in
+    review: control_blind_with_retry() otherwise fires
+    MOVE_COMMAND_EXTRA_RESENDS (api.py/const.py) additional writes of its
+    own in the background, with no echo ever available to skip them
+    early for this entity's own shared, non-motor identity (see
+    async_open_cover()'s own docstring) - silently sending this command
+    up to three times instead of the exactly one this class is built to
+    send.
+    """
     api = MagicMock()
-    api.control_blind = AsyncMock(return_value=True)
+    api.cancel_pending_move = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=True)
     cover = _build_group_cover(hass, api)
     assert cover._attr_is_closed is None
 
     await cover.async_open_cover()
 
-    api.control_blind.assert_awaited_once_with(
-        "03", CMD_UP, device_id="7953A7", source="cover"
+    api.cancel_pending_move.assert_called_once_with("7953A7", "03")
+    api.control_blind_with_retry.assert_awaited_once_with(
+        "03", CMD_UP, device_id="7953A7", source="cover", move_resends=0
     )
     assert cover._attr_is_closed is False
+    cover.async_write_ha_state.assert_called_once_with()
+
+
+async def test_group_cover_close_cancels_pending_then_sends_via_control_blind_retry(
+    hass: HomeAssistant,
+) -> None:
+    """Mirrors test_group_cover_open_cancels_pending_then_sends_via_
+    control_blind_with_retry above for the close direction - found in
+    review: this class had no test that actually checked async_close_
+    cover()'s own command or arguments (CMD_DOWN, cancel_pending_move()
+    called first, move_resends=0), only a successful-open test and a
+    write-failure test exercised via async_close_cover() for its raised-
+    error path alone.
+    """
+    api = MagicMock()
+    api.cancel_pending_move = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=True)
+    cover = _build_group_cover(hass, api)
+    assert cover._attr_is_closed is None
+
+    await cover.async_close_cover()
+
+    api.cancel_pending_move.assert_called_once_with("7953A7", "03")
+    api.control_blind_with_retry.assert_awaited_once_with(
+        "03", CMD_DOWN, device_id="7953A7", source="cover", move_resends=0
+    )
+    assert cover._attr_is_closed is True
     cover.async_write_ha_state.assert_called_once_with()
 
 
 async def test_group_cover_failed_write_never_claims_a_state_change(
     hass: HomeAssistant,
 ) -> None:
-    """A write that never reached the wire (control_blind() returning
-    False - stick disconnected, pairing active, ...) must not optimistically
-    report "closed" for a close that never actually happened - and, found
-    in review, must actually surface the failure to whoever called the
-    service instead of silently doing nothing, matching every other cover
-    in this integration's own open/close/stop failure handling.
+    """A write that never reached the wire (control_blind_with_retry()
+    returning False - stick disconnected, pairing active, ...) must not
+    optimistically report "closed" for a close that never actually
+    happened - and, found in review, must actually surface the failure to
+    whoever called the service instead of silently doing nothing,
+    matching every other cover in this integration's own open/close/stop
+    failure handling.
     """
     api = MagicMock()
-    api.control_blind = AsyncMock(return_value=False)
+    api.cancel_pending_move = MagicMock()
+    api.control_blind_with_retry = AsyncMock(return_value=False)
     api.transmit_block_reason = None
     cover = _build_group_cover(hass, api)
 
@@ -6814,6 +7676,115 @@ async def test_group_cover_failed_write_never_claims_a_state_change(
         await cover.async_close_cover()
 
     assert cover._attr_is_closed is None
+
+
+async def test_group_cover_open_does_not_send_after_a_stop_won_the_lock_race(
+    hass: HomeAssistant, connected_api: SchellenbergUsbApi
+) -> None:
+    """Regression (K1, found in review), for the group identity specifically.
+
+    Mirrors test_control_blind_with_retry_rechecks_cancellation_right_
+    before_the_write in test_api.py, driven through the real group cover
+    entry point instead of calling control_blind_with_retry() directly -
+    confirms the same api.py-level fix also protects this class, which
+    shares its exact (device_id, enum) identity with every other write
+    through the same retry machinery (see this class's own docstring).
+    Uses the real connected_api, not a MagicMock, so the actual shared
+    _move_lock is exercised rather than a mocked control_blind_with_
+    retry() that could never reproduce this race in the first place.
+
+    No HomeAssistantError expected, and self._attr_is_closed left
+    untouched - updated in review (N3/N7): control_blind_with_retry()
+    now raises MoveCancelled for exactly this case, and this class's own
+    async_open_cover() catches it and returns quietly rather than
+    reusing its genuine-failure handling for an abort the stop itself
+    asked for. An earlier version of this test asserted the opposite
+    (HomeAssistantError raised) - that was itself the bug this fix
+    closes, not the behavior to preserve.
+    """
+    group_cover = _build_group_cover(hass, connected_api)
+    # Stands in for another blind's own move/stop still occupying the
+    # lock - the group cover's own acquire() below must genuinely queue.
+    await connected_api._move_lock.acquire()
+
+    task = asyncio.ensure_future(group_cover.async_open_cover())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task.done()
+    assert written(connected_api) == []
+
+    # Registers this exact identity's own cancellation - what a stop's
+    # own control_blind_stop()/cancel_pending_move() would do - while the
+    # group cover's own call is still only queued for the lock.
+    connected_api.cancel_pending_move("7953A7", "03")
+
+    # The lock becomes free, as it would the instant that stop's own call
+    # released it, with nobody else left queued ahead of the group cover.
+    connected_api._move_lock.release()
+
+    await asyncio.wait_for(task, timeout=1)
+    assert written(connected_api) == []
+    assert group_cover._attr_is_closed is None
+
+
+async def test_group_cover_stop_cancels_pending_then_sends_via_control_blind_stop(
+    hass: HomeAssistant,
+) -> None:
+    """Goes through cancel_pending_move() then control_blind_stop() - the
+    same priority-queued, bounded-budget stop path an individual blind's
+    own async_stop_cover() uses - not control_blind_with_retry() (never
+    appropriate for a stop) or control_blind_exclusive() (un-retried; see
+    SchellenbergGroupCover's own class docstring for why that alone was
+    not enough). Previously had zero test coverage at all - found in
+    review.
+
+    stop_resends=0 is asserted too - the identical regression as
+    async_open_cover()'s own move_resends=0 (see that test's own
+    docstring): control_blind_stop() otherwise fires STOP_COMMAND_EXTRA_
+    RESENDS unconditionally for this entity's own shared, non-motor
+    identity.
+    """
+    api = MagicMock()
+    api.cancel_pending_move = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.CONFIRMED)
+    cover = _build_group_cover(hass, api)
+
+    await cover.async_stop_cover()
+
+    api.cancel_pending_move.assert_called_once_with("7953A7", "03")
+    api.control_blind_stop.assert_awaited_once_with(
+        "03", device_id="7953A7", source="cover", stop_resends=0
+    )
+    cover.async_write_ha_state.assert_called_once_with()  # type: ignore[attr-defined]
+
+
+async def test_group_cover_stop_unconfirmed_is_not_treated_as_a_failure(
+    hass: HomeAssistant,
+) -> None:
+    """UNCONFIRMED still means a write went out, same as for an
+    individual blind's own manual stop - only FAILED is a real failure
+    (see async_stop_cover()'s own docstring).
+    """
+    api = MagicMock()
+    api.cancel_pending_move = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.UNCONFIRMED)
+    cover = _build_group_cover(hass, api)
+
+    await cover.async_stop_cover()  # Must not raise.
+
+
+async def test_group_cover_stop_failure_is_surfaced(hass: HomeAssistant) -> None:
+    """A stop command never confirmed as reaching the stick must raise,
+    matching every other cover's own open/close/stop failure handling.
+    """
+    api = MagicMock()
+    api.cancel_pending_move = MagicMock()
+    api.control_blind_stop = AsyncMock(return_value=StopOutcome.FAILED)
+    api.transmit_block_reason = None
+    cover = _build_group_cover(hass, api)
+
+    with pytest.raises(HomeAssistantError):
+        await cover.async_stop_cover()
 
 
 async def test_group_cover_never_touches_a_member_blinds_own_tracked_position(
@@ -6843,11 +7814,24 @@ async def test_group_cover_never_touches_a_member_blinds_own_tracked_position(
     )
     member._attr_current_cover_position = 42
     group_cover = _build_group_cover(hass, connected_api)
+    # Only the write primitive is replaced - real position tracking on
+    # the member cover above is untouched, which is this test's own
+    # point. Avoids control_blind_with_retry()'s real, open-ended
+    # (MOVE_ACK_TIMEOUT-per-attempt, 30s-budget) retry loop against this
+    # fixture's own transport, which is connected but never answers (see
+    # connected_api's own docstring) - a plain MagicMock api (as every
+    # other group-cover test above uses) would not exercise that loop in
+    # the first place.
+    connected_api.cancel_pending_move = MagicMock()  # type: ignore[method-assign]
+    connected_api.control_blind_with_retry = AsyncMock(  # type: ignore[method-assign]
+        return_value=True
+    )
 
     await group_cover.async_close_cover()
 
-    # The group cover's own write is a bare control_blind() call with no
-    # knowledge of - or effect on - any member entity object.
+    # The group cover's own write is a cancel_pending_move() +
+    # control_blind_with_retry() call pair with no knowledge of - or
+    # effect on - any member entity object.
     assert member._attr_current_cover_position == 42
 
 

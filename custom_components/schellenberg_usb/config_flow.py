@@ -1125,9 +1125,9 @@ class SchellenbergPairingSubentryFlow(ConfigSubentryFlow):
         In that second case, whichever leg CalibrationFlowHandler.
         recorded_leg_times() shows as already measured pre-fills that
         field below instead of making the person re-enter or guess a
-        number Home Assistant already knows precisely. Each field stays
-        fully editable regardless - a real measured leg is still just a
-        default, not forced, in case
+        number this integration already measured precisely. Each field
+        stays fully editable regardless - a real measured leg is still
+        just a default, not forced, in case
         the person has reason to distrust that particular run. That
         default, and the time the person actually submits for either
         field, are both rounded to two decimal places, matching the

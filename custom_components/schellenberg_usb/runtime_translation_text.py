@@ -865,6 +865,7 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "calibration": "Kalibrierung",
         "motor report": "Motor-Rückmeldung",
         "primary status": "Primärstatus",
+        "time estimate": "Zeitschätzung",
         "secondary identity activity": "Aktivität der sekundären Identität",
         "secondary identity activity (direction toggled, unconfirmed)": (
             "Aktivität der sekundären Identität (Richtung umgeschaltet, unbestätigt)"
@@ -954,6 +955,7 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "calibration": "calibración",
         "motor report": "informe del motor",
         "primary status": "estado primario",
+        "time estimate": "estimación de tiempo",
         "secondary identity activity": "actividad de la identidad secundaria",
         "secondary identity activity (direction toggled, unconfirmed)": (
             "actividad de la identidad secundaria (dirección invertida, no confirmada)"
@@ -1045,6 +1047,7 @@ _PHRASE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "calibration": "calibrage",
         "motor report": "rapport du moteur",
         "primary status": "état principal",
+        "time estimate": "estimation du temps",
         "secondary identity activity": "activité de l'identité secondaire",
         "secondary identity activity (direction toggled, unconfirmed)": (
             "activité de l'identité secondaire (direction inversée, non confirmée)"

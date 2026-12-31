@@ -111,14 +111,23 @@ MOVE_RETRY_OVERALL_TIMEOUT = 30.0
 # independent one, and why priority is what keeps this bounded by one
 # transmit cycle rather than however many other blinds' moves happen to be
 # queued. A manual stop must never queue behind a move's full
-# MOVE_RETRY_OVERALL_TIMEOUT budget, so this is deliberately much shorter:
-# comfortably more than one full transmit cycle (~1.1-1.2s per real logs,
-# the same figure MOVE_ACK_TIMEOUT's own comment cites) so the realistic
-# contention case - another stop, or this blind's own just-fired move,
-# still finishing its single in-flight transmission - resolves cleanly
-# inside this budget, while a stick stuck retrying for seconds on end
-# still leaves stop falling back quickly instead of hanging.
-STOP_RETRY_BUDGET = 2.0
+# MOVE_RETRY_OVERALL_TIMEOUT budget, so this is deliberately much shorter
+# than that - but comfortably more than a handful of transmit cycles
+# (~1.1-1.2s each per real logs, the same figure MOVE_ACK_TIMEOUT's own
+# comment cites), not just one: each of several near-simultaneous stops
+# (e.g. all shutters stopped together) needs its own full cycle, served one
+# at a time by the shared stick/lock, so the Nth one only gets to write
+# after the N-1 before it have each taken their own ~1.2s. Previously 2.0s,
+# which covered only about one contended stop - found in review (N6) to
+# make a 3rd+ simultaneous stop exhaust this budget and fall back to the
+# plain, unlocked, unretried write below, which can then collide with
+# another blind's transmission and be silently dropped as "tE" with no
+# further retry, while the dashboard still shows it as stopped. Raised to
+# cover up to six near-simultaneous stops (the real deployment this was
+# found against) with a transmit cycle each, plus margin - at the cost of
+# the last of several simultaneous stops now waiting longer, in real use,
+# before its own write goes out, rather than silently vanishing.
+STOP_RETRY_BUDGET = 8.0
 
 # Hard ceiling on how large SchellenbergProtocol's own per-connection
 # receive buffer (see its data_received() below) is allowed to grow while
@@ -423,6 +432,24 @@ def _normalize_protocol_enum(value: object) -> str:
     ):
         return normalized.zfill(2)
     return text
+
+
+class MoveCancelled(Exception):
+    """control_blind_with_retry() was cancelled before it reached the stick.
+
+    Raised instead of returning False so a caller can tell a genuine
+    send failure (stick unreachable, overall timeout) apart from an
+    intentional cancel_pending_move() - either a newer command for this
+    same identity taking over, or a stop landing on this one. Collapsing
+    both into a single False return previously made cover.py treat an
+    intentional cancellation as a real failure: clearing a newer command's
+    own, already-live target (N1) and raising HomeAssistantError for an
+    abort the caller itself asked for, e.g. "open then immediately stop"
+    (N3/N7) - both found in review against v1.12.2's K1 fix. A caller that
+    catches this should leave all state untouched and return quietly:
+    whoever did the cancelling (the newer command, or the stop handler)
+    has already left this identity in its own correct state.
+    """
 
 
 class StopOutcome(Enum):
@@ -2685,6 +2712,12 @@ class SchellenbergUsbApi:
     ) -> bool:
         """Open or close a blind, retrying "stick busy" until accepted.
 
+        Raises MoveCancelled if this call is cancelled (cancel_pending_
+        move()) before it writes - see that exception's own docstring for
+        why that must not collapse into a plain False return. Every real
+        caller must handle it explicitly; letting it propagate uncaught
+        would surface as an unrelated exception from a cover entity.
+
         move_resends overrides MOVE_COMMAND_EXTRA_RESENDS (const.py) and
         move_resend_delay overrides MOVE_COMMAND_RESEND_DELAY_SECONDS, both
         for this one call, passed through unchanged to
@@ -2699,8 +2732,9 @@ class SchellenbergUsbApi:
         Never call this for CMD_STOP - a stop has its own, much shorter
         serialization (control_blind_stop()) rather than this method's
         open-ended retry budget, so it can never queue behind a move for
-        anywhere near as long. This exists only for async_open_cover()/
-        async_close_cover().
+        anywhere near as long. Used by SchellenbergCover's own
+        async_open_cover()/async_close_cover() and SchellenbergGroupCover's
+        own async_open_cover()/async_close_cover() (cover.py).
 
         Serializes hub-wide through _move_lock, held across this whole
         wait-for-idle-then-write-then-await-ack cycle - see _move_lock's
@@ -2743,19 +2777,31 @@ class SchellenbergUsbApi:
         must not also mean unlimited elapsed time.
 
         Cancellation (cancel_pending_move()) and the overall timeout are
-        both checked once per loop iteration, before that iteration's
-        wait-for-idle and write: a stop issued for this same device_id, or
-        the deadline passing, ends this loop (returns False) before its
-        next write, rather than letting an already-queued retry resend the
-        move late. Best-effort only, like _wait_for_transmitter_idle()
-        itself: either arriving while already inside a long idle-wait is
-        not preempted mid-wait, only picked up afterwards - in practice
-        that wait almost always resolves within about 1.2s (one transmit
-        cycle), not its full 5s budget, so the realistic worst case is
-        short. Cancellation alone - not the overall timeout, which has no
-        remaining meaning once this method has already returned - is
-        checked a second time, after this same loop has already
-        succeeded and this method has returned True: no longer here, but
+        both checked once at the top of each loop iteration, before that
+        iteration's wait-for-idle and write: a stop issued for this same
+        device_id, or a newer call for this same identity (cancel_pending_
+        move() runs unconditionally at the top of async_open_cover()/
+        async_close_cover(), see cover.py), or the deadline passing, ends
+        this loop before its next write, rather than letting an
+        already-queued retry resend the move late. Cancellation raises
+        MoveCancelled (see its own docstring); the overall timeout still
+        returns False, since it is a genuine failure, not an intentional
+        abort. Best-effort only, like
+        _wait_for_transmitter_idle() itself: either arriving while already
+        inside a long idle-wait is not preempted mid-wait, only picked up
+        afterwards - in practice that wait almost always resolves within
+        about 1.2s (one transmit cycle), not its full 5s budget, so the
+        realistic worst case is short. Cancellation is checked again right
+        before the write itself, alongside the second has_priority_waiter()
+        check above: a stop can win the lock race and finish between the
+        loop-top check and this point, and has_priority_waiter() alone only
+        catches a stop still waiting, not one that already ran - without
+        this second cancellation check, this call would send its
+        now-cancelled move right after the stop it was supposed to yield to
+        (found in review). Cancellation alone - not the overall timeout,
+        which has no remaining meaning once this method has already
+        returned - is checked a third time, after this same loop has
+        already succeeded and this method has returned True: no longer here, but
         inside _send_move_resends_and_cleanup() (this same call's own
         detached background task, spawned the moment the write is
         accepted - see its own docstring), immediately before each of
@@ -2780,10 +2826,10 @@ class SchellenbergUsbApi:
             )
             return False
         if device_id is None:
-            # Every real caller - async_open_cover()/async_close_cover(),
-            # the only two - always passes its own blind's device_id (see
-            # this method's own docstring: it exists only for them). The
-            # per-device tracking below needs a real device to key it by,
+            # Every real caller (see this method's own docstring for the
+            # four of them) always passes its own blind's or group's
+            # device_id. The per-device tracking below needs a real
+            # device to key it by,
             # so bail out the same defensive way as the not-a-move check
             # above rather than letting a hypothetical future caller that
             # forgot to pass one fall through with no device to track.
@@ -2829,7 +2875,22 @@ class SchellenbergUsbApi:
                     # to check first. Cleared centrally in this method's
                     # own `finally` below instead, once this specific call
                     # actually exits.
-                    return False
+                    #
+                    # Raises rather than returning False - see MoveCancelled's
+                    # own docstring for why a cancellation must be told apart
+                    # from a genuine failure (found in review, N1/N3/N7).
+                    #
+                    # Except when already disconnected: handle_connection_
+                    # lost() snapshots every in-flight move into
+                    # _move_cancel_requested too (see its own comment), but
+                    # a lost connection is a genuine failure, not an
+                    # intentional per-identity cancellation - raising
+                    # MoveCancelled for it would silently swallow a real
+                    # error instead of surfacing it to the caller, so this
+                    # still returns False here, same as before.
+                    if not self._is_connected:
+                        return False
+                    raise MoveCancelled()
                 if time.monotonic() >= retry_deadline:
                     _LOGGER.warning(
                         "Giving up on move after retrying for %.0fs with "
@@ -2872,6 +2933,18 @@ class SchellenbergUsbApi:
                         # A stop started waiting its turn while this call
                         # was parked above - still time to yield, one
                         # write away from going out ahead of it.
+                        continue
+                    if move_call_token in self._move_cancel_requested.get(identity, ()):
+                        # cancel_pending_move() can land after the loop-top
+                        # check but before this write - a stop that wins
+                        # the lock race first (has_priority_waiter() above
+                        # only catches a stop still *waiting*, not one
+                        # that already ran and released) leaves this call
+                        # none the wiser otherwise, and it would send its
+                        # now-cancelled move right after the stop (found
+                        # in review, K1). Loop back to the top, which
+                        # raises MoveCancelled on the very next iteration
+                        # (see this method's own docstring, N1/N3/N7).
                         continue
                     self._move_ack_event.clear()
                     self._move_ack_result = None
@@ -3187,156 +3260,230 @@ class SchellenbergUsbApi:
         _move_ack_result bookkeeping a move does - safe here specifically
         because holding _move_lock guarantees no move can be in its own
         write-and-await-ack phase at the same time.
+
+        Registers this call's own move_call_token in _moves_in_progress
+        up front, before this stop's own primary write is even attempted -
+        not only once it is confirmed accepted, as before. Found in
+        review (A2): a new move command issued for this same identity
+        while this stop was still only waiting for the lock or for the
+        stick to go idle called cancel_pending_move() too early to find
+        this token at all, since it did not exist yet - so that move's own
+        cancellation request was silently lost, and once this stop's own
+        later, detached resends (_send_stop_resends_and_cleanup()) then
+        fired on schedule, they could still land after - and re-stop - the
+        new move that had, by then, genuinely started. Registering the
+        token here instead means a same-identity cancel_pending_move()
+        call made at any point from here onward reliably reaches it.
+        This can never cancel the stop's own primary write below, which
+        never checks _move_cancel_requested - only the detached resends do
+        - so this only ever affects the resends, never the first stop
+        itself, matching control_blind_with_retry()'s own cancellation
+        checks never affecting a write already underway.
+
+        The whole body below is wrapped in a single try/finally that
+        releases this token unless the detached resend task above has
+        taken over owning it - mirroring control_blind_with_retry()'s own
+        identical resend_task_spawned pattern. Found missing in a later
+        review round: moving registration earlier (A2, above) widened the
+        window in which this call could be interrupted - by an exception,
+        or by the owning task being cancelled while awaiting the lock, the
+        idle wait, or the ack event - before reaching either of this
+        method's own release points, silently leaking the token forever
+        otherwise.
         """
         requested_at = time.monotonic()
         deadline = requested_at + STOP_RETRY_BUDGET
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                await asyncio.wait_for(
-                    self._move_lock.acquire(priority=True), timeout=remaining
-                )
-            except TimeoutError:
-                break
-            try:
+        # Registered up front, before this call's own primary write is
+        # even attempted - see this method's own docstring (A2) for why.
+        identity = (device_id, device_enum) if device_id is not None else None
+        move_call_token = object()
+        if identity is not None:
+            self._moves_in_progress.setdefault(identity, set()).add(move_call_token)
+        # Set just before the one `return StopOutcome.CONFIRMED` below that
+        # spawns _send_stop_resends_and_cleanup() - see this method's own
+        # `finally` further down for why it needs to know.
+        resend_task_spawned = False
+        try:
+            while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                if not await self._wait_for_transmitter_idle(
-                    "sending a stop command", timeout=remaining
-                ):
-                    continue
-                self._move_ack_event.clear()
-                self._move_ack_result = None
-                self._move_awaiting_ack = True
-                sent = await self.control_blind(
-                    device_enum, CMD_STOP, device_id=device_id, source=source
-                )
-                if not sent:
-                    self._move_awaiting_ack = False
-                    return StopOutcome.FAILED
-                # Snapshotted here, logged only below once this same write
-                # is confirmed accepted - not every attempt that merely
-                # transmitted and then got bounced "tE" (busy). A
-                # busy-retry sequence can genuinely reach this line more
-                # than once per call; only the figure for the attempt that
-                # actually succeeds is reported, so this always logs
-                # exactly once per call, for the real, final wait - not
-                # once per attempt.
-                transmit_wait = time.monotonic() - requested_at
-                # Bounded by whatever is left of STOP_RETRY_BUDGET, not
-                # unconditionally the full MOVE_ACK_TIMEOUT - lock
-                # contention from another near-simultaneous blind command
-                # (plus acquiring the lock and waiting for idle above) can
-                # already have spent most of the budget by this point, and
-                # waiting the full 1.0s regardless let this method overrun
-                # its own documented budget by up to that same margin.
-                # Never negative: asyncio.wait_for(timeout=0) still returns
-                # immediately (TimeoutError if not already set) rather
-                # than raising on its own.
-                ack_wait_timeout = min(
-                    MOVE_ACK_TIMEOUT, max(deadline - time.monotonic(), 0.0)
-                )
                 try:
                     await asyncio.wait_for(
-                        self._move_ack_event.wait(), timeout=ack_wait_timeout
+                        self._move_lock.acquire(priority=True), timeout=remaining
                     )
                 except TimeoutError:
-                    _LOGGER.warning(
-                        "No t1/tE reply to stop write within %.1fs "
-                        "source=%s device_id=%s - retrying",
-                        ack_wait_timeout,
+                    break
+                try:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if not await self._wait_for_transmitter_idle(
+                        "sending a stop command", timeout=remaining
+                    ):
+                        continue
+                    self._move_ack_event.clear()
+                    self._move_ack_result = None
+                    self._move_awaiting_ack = True
+                    sent = await self.control_blind(
+                        device_enum, CMD_STOP, device_id=device_id, source=source
+                    )
+                    if not sent:
+                        self._move_awaiting_ack = False
+                        return StopOutcome.FAILED
+                    # Snapshotted here, logged only below once this same write
+                    # is confirmed accepted - not every attempt that merely
+                    # transmitted and then got bounced "tE" (busy). A
+                    # busy-retry sequence can genuinely reach this line more
+                    # than once per call; only the figure for the attempt that
+                    # actually succeeds is reported, so this always logs
+                    # exactly once per call, for the real, final wait - not
+                    # once per attempt.
+                    transmit_wait = time.monotonic() - requested_at
+                    # Bounded by whatever is left of STOP_RETRY_BUDGET, not
+                    # unconditionally the full MOVE_ACK_TIMEOUT - lock
+                    # contention from another near-simultaneous blind command
+                    # (plus acquiring the lock and waiting for idle above) can
+                    # already have spent most of the budget by this point, and
+                    # waiting the full 1.0s regardless let this method overrun
+                    # its own documented budget by up to that same margin.
+                    # Never negative: asyncio.wait_for(timeout=0) still returns
+                    # immediately (TimeoutError if not already set) rather
+                    # than raising on its own.
+                    ack_wait_timeout = min(
+                        MOVE_ACK_TIMEOUT, max(deadline - time.monotonic(), 0.0)
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            self._move_ack_event.wait(), timeout=ack_wait_timeout
+                        )
+                    except TimeoutError:
+                        _LOGGER.warning(
+                            "No t1/tE reply to stop write within %.1fs "
+                            "source=%s device_id=%s - retrying",
+                            ack_wait_timeout,
+                            source,
+                            device_id or "unknown",
+                        )
+                    self._move_awaiting_ack = False
+                finally:
+                    self._move_lock.release()
+                if self._move_ack_result is True:
+                    # Recorded here, before this call returns - see
+                    # acked_at_out's own paragraph in this method's docstring
+                    # for why that moment, not whenever this call eventually
+                    # returns, is what async_stop_cover() actually needs.
+                    if acked_at_out is not None:
+                        acked_at_out.append(time.monotonic())
+                    _LOGGER.info(
+                        "Stop command transmitting after waiting %.3fs for the "
+                        "shared transmitter source=%s device_id=%s",
+                        transmit_wait,
                         source,
                         device_id or "unknown",
                     )
-                self._move_awaiting_ack = False
-            finally:
-                self._move_lock.release()
-            if self._move_ack_result is True:
-                # Recorded here, before this call returns - see
-                # acked_at_out's own paragraph in this method's docstring
-                # for why that moment, not whenever this call eventually
-                # returns, is what async_stop_cover() actually needs.
-                if acked_at_out is not None:
-                    acked_at_out.append(time.monotonic())
-                _LOGGER.info(
-                    "Stop command transmitting after waiting %.3fs for the "
-                    "shared transmitter source=%s device_id=%s",
-                    transmit_wait,
-                    source,
-                    device_id or "unknown",
-                )
-                # The stick has accepted this stop - as far as this
-                # integration can ever observe, it is done (motor_result
-                # stays unknown either way; see STOP_COMMAND_EXTRA_
-                # RESENDS's own comment in const.py for why that one-hop
-                # ack is not the same as knowing the motor caught it).
-                #
-                # The configured number of extra, best-effort frames used
-                # to fire right here, inline, before this method ever
-                # returned - found, from a direct real-world report, to
-                # leave async_stop_cover() awaiting this whole method (and
-                # so leaving live position tracking running - see that
-                # method's own docstring for why - ticking the dashboard
-                # down in real time) for up to STOP_COMMAND_EXTRA_RESENDS *
-                # STOP_COMMAND_RESEND_DELAY_SECONDS after the blind had
-                # already actually stopped: the backdated final position
-                # async_stop_cover() computes via acked_at_out was correct,
-                # but nothing stopped the live estimate from visibly
-                # advancing past it in the meantime. Detached into
-                # _send_stop_resends_and_cleanup() instead, mirroring
-                # _send_move_resends_and_cleanup()'s own identical split on
-                # the move side (see its docstring for the same reasoning
-                # applied there first): this call now returns, and the
-                # caller can freeze the displayed position, the moment the
-                # primary write is actually accepted, while the resends
-                # still go out independently afterwards for RF reliability.
-                #
-                # Needs a real device_id to key cancellation tracking by -
-                # see _moves_in_progress's/_move_cancel_requested's own
-                # comments in __init__. Every real caller (async_stop_
-                # cover(), the auto-stop-at-target branch) always passes
-                # its own blind's device_id, so the plain inline fallback
-                # below is never reached from any of them in practice;
-                # kept only so a hypothetical future caller that omits it
-                # still gets a correct, if non-detached, stop rather than
-                # an untracked resend nothing could ever cancel.
-                if device_id is not None:
-                    move_call_token = object()
-                    self._moves_in_progress.setdefault(
-                        (device_id, device_enum), set()
-                    ).add(move_call_token)
-                    self.hass.async_create_task(
-                        self._send_stop_resends_and_cleanup(
-                            device_id,
-                            move_call_token,
-                            device_enum,
-                            source,
-                            requested_at,
-                            stop_resends,
-                            stop_resend_delay,
-                        ),
-                        name="schellenberg-stop-resend",
-                    )
-                else:
-                    fallback_resend_delay = (
-                        stop_resend_delay
-                        if stop_resend_delay is not None
-                        else STOP_COMMAND_RESEND_DELAY_SECONDS
-                    )
-                    for _ in range(
-                        stop_resends
-                        if stop_resends is not None
-                        else STOP_COMMAND_EXTRA_RESENDS
-                    ):
-                        await asyncio.sleep(fallback_resend_delay)
-                        await self.control_blind(
-                            device_enum, CMD_STOP, device_id=device_id, source=source
+                    # The stick has accepted this stop - as far as this
+                    # integration can ever observe, it is done (motor_result
+                    # stays unknown either way; see STOP_COMMAND_EXTRA_
+                    # RESENDS's own comment in const.py for why that one-hop
+                    # ack is not the same as knowing the motor caught it).
+                    #
+                    # The configured number of extra, best-effort frames used
+                    # to fire right here, inline, before this method ever
+                    # returned - found, from a direct real-world report, to
+                    # leave async_stop_cover() awaiting this whole method (and
+                    # so leaving live position tracking running - see that
+                    # method's own docstring for why - ticking the dashboard
+                    # down in real time) for up to STOP_COMMAND_EXTRA_RESENDS *
+                    # STOP_COMMAND_RESEND_DELAY_SECONDS after the blind had
+                    # already actually stopped: the backdated final position
+                    # async_stop_cover() computes via acked_at_out was correct,
+                    # but nothing stopped the live estimate from visibly
+                    # advancing past it in the meantime. Detached into
+                    # _send_stop_resends_and_cleanup() instead, mirroring
+                    # _send_move_resends_and_cleanup()'s own identical split on
+                    # the move side (see its docstring for the same reasoning
+                    # applied there first): this call now returns, and the
+                    # caller can freeze the displayed position, the moment the
+                    # primary write is actually accepted, while the resends
+                    # still go out independently afterwards for RF reliability.
+                    #
+                    # Needs a real device_id to key cancellation tracking by -
+                    # see _moves_in_progress's/_move_cancel_requested's own
+                    # comments in __init__. Every real caller (SchellenbergCover's
+                    # async_stop_cover(), its own auto-stop-at-target branch,
+                    # SchellenbergGroupCover's async_stop_cover() - cover.py)
+                    # always passes its own blind's or group's device_id, so
+                    # the plain inline fallback below is never reached from any
+                    # of them in practice;
+                    # kept only so a hypothetical future caller that omits it
+                    # still gets a correct, if non-detached, stop rather than
+                    # an untracked resend nothing could ever cancel.
+                    #
+                    # Reuses the move_call_token already registered above
+                    # (see this method's own docstring, A2) rather than
+                    # minting a new one here - the detached resend task below
+                    # takes over owning/releasing it from here on - see this
+                    # method's own `finally` further down for why
+                    # resend_task_spawned must be set in that case.
+                    if device_id is not None:
+                        self.hass.async_create_task(
+                            self._send_stop_resends_and_cleanup(
+                                device_id,
+                                move_call_token,
+                                device_enum,
+                                source,
+                                requested_at,
+                                stop_resends,
+                                stop_resend_delay,
+                            ),
+                            name="schellenberg-stop-resend",
                         )
-                return StopOutcome.CONFIRMED
-            await asyncio.sleep(0.1)
+                        resend_task_spawned = True
+                    else:
+                        fallback_resend_delay = (
+                            stop_resend_delay
+                            if stop_resend_delay is not None
+                            else STOP_COMMAND_RESEND_DELAY_SECONDS
+                        )
+                        for _ in range(
+                            stop_resends
+                            if stop_resends is not None
+                            else STOP_COMMAND_EXTRA_RESENDS
+                        ):
+                            await asyncio.sleep(fallback_resend_delay)
+                            await self.control_blind(
+                                device_enum,
+                                CMD_STOP,
+                                device_id=device_id,
+                                source=source,
+                            )
+                    return StopOutcome.CONFIRMED
+                await asyncio.sleep(0.1)
+        finally:
+            # Releases the token for every path that reaches this
+            # `finally` without having spawned the detached resend task
+            # above - FAILED, the budget-exhausted fall-through below, and
+            # any exception/cancellation propagating out of this method
+            # (e.g. the owning task being cancelled while awaiting the
+            # lock, the idle wait, or the ack event) - not just the two
+            # explicit release call sites this method used to have before
+            # this `try/finally` wrapped the whole body. Found in review:
+            # control_blind_with_retry() already needed the identical
+            # fix (resend_task_spawned there, mirrored here) for the
+            # identical reason - a token registered up front (A2) but
+            # only ever released from specific, enumerated exit points
+            # leaks silently from any exit point its author didn't
+            # enumerate. (Deliberately not a bare `return` to skip this
+            # block - see control_blind_with_retry()'s own identical
+            # comment for why.)
+            if identity is not None and not resend_task_spawned:
+                self._release_move_call_token(identity, move_call_token)
+        # The locked/retried path above never reached CONFIRMED (which
+        # would have returned, with the resend task now owning the
+        # token) or FAILED (which already returned, released by the
+        # `finally` above) - this call is falling through to the plain,
+        # unlocked write below instead, with the token already released.
         _LOGGER.warning(
             "Giving up on stop after %.1fs with no accept, falling back to "
             "a plain write source=%s device_id=%s",

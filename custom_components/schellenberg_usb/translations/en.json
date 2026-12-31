@@ -53,7 +53,7 @@
         },
         "calibration_initial_state": {
           "title": "Before you start",
-          "description": "To calibrate {device_name} accurately, Home Assistant needs to know which shutter movement direction should be calibrated first.{recalibration_notice}",
+          "description": "To calibrate {device_name} accurately, the Schellenberg USB integration needs to know which shutter movement direction should be calibrated first.{recalibration_notice}",
           "data": {
             "initial_state": "What is the shutter's current state?"
           },
@@ -61,17 +61,17 @@
         },
         "calibration_open_instruction": {
           "title": "Open the shutter",
-          "description": "Now we will measure how long it takes to open {device_name}. Press Start **and then** the open button on the control to start the measurement. The calibration only starts when an upward movement message from the shutter has been transmitted to Home Assistant and subsequently processed by Home Assistant.",
+          "description": "Now we will measure how long it takes to open {device_name}. Press Start **and then** the open button on the control to start the measurement. The calibration only starts when an upward movement message from the shutter has been transmitted to the Schellenberg USB integration and subsequently processed by it.",
           "submit": "Start"
         },
         "calibration_close_instruction": {
           "title": "Close the shutter",
-          "description": "Now we will measure how long it takes to close {device_name}. Press Start **and then** the close button on the control to start the calibration. The calibration only starts when a downward movement message from the shutter has been transmitted to Home Assistant and subsequently processed by Home Assistant.",
+          "description": "Now we will measure how long it takes to close {device_name}. Press Start **and then** the close button on the control to start the calibration. The calibration only starts when a downward movement message from the shutter has been transmitted to the Schellenberg USB integration and subsequently processed by it.",
           "submit": "Start"
         },
         "calibration_timeout_choice": {
           "title": "No response from the shutter",
-          "description": "Home Assistant did not detect the expected movement in time. Try again, or enter the travel times manually instead.",
+          "description": "The Schellenberg USB integration did not detect the expected movement in time. Try again, or enter the travel times manually instead.",
           "menu_options": {
             "calibration_retry": "Try again",
             "manual_times": "Manually set the shutter motor's travel times"
@@ -153,7 +153,7 @@
         },
         "discover_status": {
           "title": "Capture remote-control signals",
-          "description": "Selected device: {selected_blind}\nCommand/transmit identity: {command_identity}\n\nAfter pressing Start listening, use the original Schellenberg remote control for this device channel: Press UP, STOP, DOWN, STOP. Home Assistant listens for 45 seconds and groups every received device ID, enum value, command, and timestamp.",
+          "description": "Selected device: {selected_blind}\nCommand/transmit identity: {command_identity}\n\nAfter pressing Start listening, use the original Schellenberg remote control for this device channel: Press UP, STOP, DOWN, STOP. The Schellenberg USB integration listens for 45 seconds and groups every received device ID, enum value, command, and timestamp.",
           "submit": "Start listening"
         },
         "confirm_status_discovery": {
@@ -202,7 +202,7 @@
         },
         "teach_motor": {
           "title": "Pair a new shutter and overwrite it with this shutter's data",
-          "description": "Selected device: {selected_blind}\nCommand/transmit identity: {command_device_id}/{command_enum}\n\nCaution: existing motor data will be overwritten after this process.\n\nOptional: before sending, select the device's channel on an already paired original remote control, press its programming button until the channel LED blinks, and then press the Stop button on the remote control. Home Assistant sends the teach-in command 60, waits for the stick's ACK confirmation, sends the finish command 40 on the same enum value, and then performs a short Up/Stop test on the device. The stick's ACK confirmations do not prove that the device has learned the teach-in code enum 60 or has moved. Do not repeat command 60 outside the motor programming sequence; it can also change the direction of rotation.",
+          "description": "Selected device: {selected_blind}\nCommand/transmit identity: {command_device_id}/{command_enum}\n\nCaution: existing motor data will be overwritten after this process.\n\nOptional: before sending, select the device's channel on an already paired original remote control, press its programming button until the channel LED blinks, and then press the Stop button on the remote control. The Schellenberg USB integration sends the teach-in command 60, waits for the stick's ACK confirmation, sends the finish command 40 on the same enum value, and then performs a short Up/Stop test on the device. The stick's ACK confirmations do not prove that the device has learned the teach-in code enum 60 or has moved. Do not repeat command 60 outside the motor programming sequence; it can also change the direction of rotation.",
           "submit": "Send teach-in command to device and test"
         },
         "send_raw_command": {
@@ -261,7 +261,8 @@
         },
         "members": {
           "title": "Select member shutters",
-          "description": "Choose the shutters this group should move together. Choose at least two shutters here. Each shutter selected here will be taught this group's shared channel in the next step. Home Assistant removes each selected shutter's own individual entry the moment you press Continue, since it has no way to confirm afterward which motors actually kept their old pairing.",
+          "description": "Choose the shutters this group should move together. Choose at least two shutters here. Each shutter selected here will be taught this group's shared channel in the next step. The Schellenberg USB integration removes each selected shutter's own individual entry once this step succeeds and moves on to the next step, since it has no way to confirm afterward which motors actually kept their old pairing.",
+          "submit": "Continue",
           "data": {
             "group_members": "Member shutters"
           }
